@@ -1,3 +1,5 @@
+use std::io;
+
 use iroh::{
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
@@ -75,15 +77,15 @@ impl ProtocolHandler for PigeonsProtocol {
     }
 }
 
-async fn read_stream_preface<R>(reader: &mut R) -> std::io::Result<()>
+async fn read_stream_preface<R>(reader: &mut R) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
 {
     let mut preface = [0; PigeonsProtocol::STREAM_PREFACE.len()];
     reader.read_exact(&mut preface).await?;
     if preface != PigeonsProtocol::STREAM_PREFACE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
             "invalid pigeons stream preface",
         ));
     }
@@ -93,6 +95,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tokio::{io::duplex, time::timeout};
+
     use crate::tunnel::{RoostConfig, Tunnel};
     use iroh::RelayUrl;
     use tokio::io::AsyncWriteExt;
@@ -100,7 +105,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_preface_is_required_and_consumed() {
-        let (mut writer, mut reader) = tokio::io::duplex(16);
+        let (mut writer, mut reader) = duplex(16);
         writer
             .write_all(&PigeonsProtocol::STREAM_PREFACE)
             .await
@@ -111,11 +116,11 @@ mod tests {
         reader.read_exact(&mut banner).await.unwrap();
         assert_eq!(&banner, b"SSH-");
 
-        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let (mut writer, mut reader) = duplex(1);
         writer.write_all(&[1]).await.unwrap();
         assert_eq!(
             read_stream_preface(&mut reader).await.unwrap_err().kind(),
-            std::io::ErrorKind::InvalidData
+            io::ErrorKind::InvalidData
         );
     }
 
@@ -152,8 +157,8 @@ mod tests {
         let mut client_builder = Tunnel::builder_ephemeral().await.unwrap();
         client_builder.relay_urls = vec![relay];
         let client = client_builder.build().await.unwrap();
-        let connection = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+        let connection = timeout(
+            Duration::from_secs(10),
             client
                 .endpoint()
                 .connect(server_addr, PigeonsProtocol::ALPN),
@@ -168,11 +173,10 @@ mod tests {
         send.write_all(b"half-close-payload").await.unwrap();
         send.shutdown().await.unwrap();
 
-        let response =
-            tokio::time::timeout(std::time::Duration::from_secs(10), receive.read_to_end(128))
-                .await
-                .expect("remote response should finish")
-                .expect("clean peer close must be stream EOF");
+        let response = timeout(Duration::from_secs(10), receive.read_to_end(128))
+            .await
+            .expect("remote response should finish")
+            .expect("clean peer close must be stream EOF");
         assert_eq!(response, b"SSH-2.0-pigeons-test\r\nDRAINED");
 
         service.await.unwrap();
