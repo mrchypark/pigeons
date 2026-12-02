@@ -176,6 +176,7 @@ impl Tunnel {
         let mut stdout = io::stdout();
 
         copy_both(&mut stdin, &mut stdout, &mut iroh_recv, &mut iroh_send).await?;
+        iroh_send.stopped().await?;
 
         Ok(())
     }
@@ -255,6 +256,7 @@ async fn bridge_connection(
         &mut iroh_send,
     )
     .await?;
+    iroh_send.stopped().await?;
 
     Ok(())
 }
@@ -335,4 +337,64 @@ fn iroh_services_api_secret(config: &Config) -> Result<Option<ApiSecret>> {
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn client_can_send_after_server_eof() {
+        let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssh_port = service.local_addr().unwrap().port();
+        let receiver = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = service.accept().await.unwrap();
+                if stream.write_all(b"banner").await.is_err() || stream.shutdown().await.is_err() {
+                    continue;
+                }
+                let mut payload = Vec::new();
+                if stream.read_to_end(&mut payload).await.is_ok() && !payload.is_empty() {
+                    break payload;
+                }
+            }
+        });
+        let relay: RelayUrl = "http://127.0.0.1:9".parse().unwrap();
+        let mut server_builder = Tunnel::builder_ephemeral().await.unwrap();
+        server_builder.roost = Some(RoostConfig { ssh_port });
+        server_builder.relay_urls = vec![relay.clone()];
+        let server = server_builder.build().await.unwrap();
+        let mut client_builder = Tunnel::builder_ephemeral().await.unwrap();
+        client_builder.relay_urls = vec![relay];
+        let client = client_builder.build().await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut local = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let endpoint = client.endpoint().clone();
+        let remote = server.endpoint().addr();
+        let bridge =
+            tokio::spawn(async move { bridge_connection(socket, &endpoint, remote).await });
+        let mut banner = Vec::new();
+        timeout(Duration::from_secs(10), local.read_to_end(&mut banner))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(banner, b"banner");
+        local.write_all(b"after-eof").await.unwrap();
+        local.shutdown().await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(10), receiver)
+                .await
+                .unwrap()
+                .unwrap(),
+            b"after-eof"
+        );
+        bridge.await.unwrap().unwrap();
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+    }
 }
