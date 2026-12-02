@@ -176,7 +176,7 @@ impl Tunnel {
         let mut stdin = io::stdin();
         let mut stdout = io::stdout();
 
-        copy_both_client(&mut stdin, &mut stdout, &mut iroh_recv, &mut iroh_send).await?;
+        copy_both_iroh(&mut stdin, &mut stdout, &mut iroh_recv, &mut iroh_send).await?;
         ensure_delivery(iroh_send.stopped().await?)?;
 
         Ok(())
@@ -255,7 +255,7 @@ async fn bridge_connection(
     iroh_send.flush().await?;
     let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
 
-    copy_both_client(
+    copy_both_iroh(
         &mut tcp_read,
         &mut tcp_write,
         &mut iroh_recv,
@@ -274,7 +274,7 @@ fn ensure_delivery(stopped: Option<VarInt>) -> Result<()> {
     Ok(())
 }
 
-async fn copy_both_client<AR, AW, BR>(
+pub(crate) async fn copy_both_iroh<AR, AW, BR>(
     a_reader: &mut AR,
     a_writer: &mut AW,
     b_reader: &mut BR,
@@ -285,13 +285,39 @@ where
     AW: AsyncWrite + Unpin,
     BR: AsyncRead + Unpin,
 {
-    match copy_both(a_reader, a_writer, b_reader, b_writer).await {
-        Ok(counts) => Ok(counts),
-        Err(error) => {
-            let _ = b_writer.reset(VarInt::from_u32(0));
-            Err(error)
+    // Dropping an unfinished SendStream otherwise sends FIN, hiding cancellation.
+    struct ResetOnDrop<'a> {
+        stream: &'a mut SendStream,
+        complete: bool,
+    }
+    impl Drop for ResetOnDrop<'_> {
+        fn drop(&mut self) {
+            if !self.complete {
+                let _ = self.stream.reset(VarInt::from_u32(0));
+            }
         }
     }
+    let mut send = ResetOnDrop {
+        stream: b_writer,
+        complete: false,
+    };
+    let stopped = send.stream.stopped();
+    let result = {
+        let copy = copy_both(a_reader, a_writer, b_reader, send.stream);
+        tokio::pin!(copy);
+        tokio::select! {
+            result = &mut copy => result,
+            stopped = stopped => match stopped.map_err(io::Error::other)? {
+                None => copy.await,
+                Some(code) => Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!("peer stopped the stream with code {code}"),
+                )),
+            },
+        }
+    };
+    send.complete = result.is_ok();
+    result
 }
 
 pub(crate) async fn copy_both<AR, AW, BR, BW>(
@@ -373,10 +399,11 @@ fn iroh_services_api_secret(config: &Config) -> Result<Option<ApiSecret>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use iroh::{endpoint::Connection, protocol::ProtocolHandler};
     use std::{
-        future::Future,
+        future::{Future, poll_fn},
         pin::Pin,
         task::{Context, Poll},
         time::Duration,
@@ -504,60 +531,64 @@ mod tests {
 
     #[tokio::test]
     async fn client_read_error_resets_send_instead_of_clean_eof() {
-        use iroh::endpoint::{ReadError, ReadToEndError};
-        let server = Endpoint::builder(presets::N0)
-            .relay_mode(RelayMode::Disabled)
-            .alpns(vec![PigeonsProtocol::ALPN.to_vec()])
-            .bind()
-            .await
-            .unwrap();
-        let client = Endpoint::builder(presets::N0)
-            .relay_mode(RelayMode::Disabled)
-            .bind()
-            .await
-            .unwrap();
-        let (connection, peer) = timeout(Duration::from_secs(10), async {
-            tokio::join!(
-                client.connect(server.addr(), PigeonsProtocol::ALPN),
-                async { server.accept().await.unwrap().await }
-            )
-        })
-        .await
-        .unwrap();
-        let connection = connection.unwrap();
-        let peer = peer.unwrap();
-        let (mut send, mut recv) = connection.open_bi().await.unwrap();
-        send.write_all(&PigeonsProtocol::STREAM_PREFACE)
-            .await
-            .unwrap();
-        let (mut peer_send, mut peer_recv) = peer.accept_bi().await.unwrap();
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let peer_task = tokio::spawn(async move {
-            let mut bytes = [0; 8];
-            peer_recv.read_exact(&mut bytes).await.unwrap();
-            assert_eq!(&bytes, b"\0partial");
-            ready_tx.send(()).unwrap();
-            let result = timeout(Duration::from_secs(10), peer_recv.read_to_end(128))
+        timeout(Duration::from_secs(15), async {
+            use iroh::endpoint::{ReadError, ReadToEndError};
+            let server = Endpoint::builder(presets::N0)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![PigeonsProtocol::ALPN.to_vec()])
+                .bind()
                 .await
                 .unwrap();
-            // Keep the reverse stream open until the result is observed.
-            let _ = &mut peer_send;
-            result
-        });
-        let mut source = FailAfterPeerReads {
-            ready: ready_rx,
-            sent: false,
-        };
-        let result = copy_both_client(&mut source, &mut sink(), &mut recv, &mut send).await;
-        assert_eq!(result.unwrap_err().to_string(), "injected read failure");
-        drop(send);
-        let observed = peer_task.await.unwrap();
-        assert!(
-            matches!(observed, Err(ReadToEndError::Read(ReadError::Reset(_)))),
-            "{observed:?}"
-        );
-        client.close().await;
-        server.close().await;
+            let client = Endpoint::builder(presets::N0)
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap();
+            let (connection, peer) = timeout(Duration::from_secs(10), async {
+                tokio::join!(
+                    client.connect(server.addr(), PigeonsProtocol::ALPN),
+                    async { server.accept().await.unwrap().await }
+                )
+            })
+            .await
+            .unwrap();
+            let connection = connection.unwrap();
+            let peer = peer.unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(&PigeonsProtocol::STREAM_PREFACE)
+                .await
+                .unwrap();
+            let (mut peer_send, mut peer_recv) = peer.accept_bi().await.unwrap();
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let peer_task = tokio::spawn(async move {
+                let mut bytes = [0; 8];
+                peer_recv.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(&bytes, b"\0partial");
+                ready_tx.send(()).unwrap();
+                let result = timeout(Duration::from_secs(10), peer_recv.read_to_end(128))
+                    .await
+                    .unwrap();
+                // Keep the reverse stream open until the result is observed.
+                let _ = &mut peer_send;
+                result
+            });
+            let mut source = FailAfterPeerReads {
+                ready: ready_rx,
+                sent: false,
+            };
+            let result = copy_both_iroh(&mut source, &mut sink(), &mut recv, &mut send).await;
+            assert_eq!(result.unwrap_err().to_string(), "injected read failure");
+            drop(send);
+            let observed = peer_task.await.unwrap();
+            assert!(
+                matches!(observed, Err(ReadToEndError::Read(ReadError::Reset(_)))),
+                "{observed:?}"
+            );
+            client.close().await;
+            server.close().await;
+        })
+        .await
+        .expect("transport test must terminate");
     }
 
     #[test]
@@ -568,54 +599,346 @@ mod tests {
 
     #[tokio::test]
     async fn client_can_send_after_server_eof() {
-        let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ssh_port = service.local_addr().unwrap().port();
-        let receiver = tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = service.accept().await.unwrap();
-                if stream.write_all(b"banner").await.is_err() || stream.shutdown().await.is_err() {
-                    continue;
-                }
-                let mut payload = Vec::new();
-                if stream.read_to_end(&mut payload).await.is_ok() && !payload.is_empty() {
-                    break payload;
-                }
-            }
-        });
-        let relay: RelayUrl = "http://127.0.0.1:9".parse().unwrap();
-        let mut server_builder = Tunnel::builder_ephemeral().await.unwrap();
-        server_builder.roost = Some(RoostConfig { ssh_port });
-        server_builder.relay_urls = vec![relay.clone()];
-        let server = server_builder.build().await.unwrap();
-        let mut client_builder = Tunnel::builder_ephemeral().await.unwrap();
-        client_builder.relay_urls = vec![relay];
-        let client = client_builder.build().await.unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut local = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (socket, _) = listener.accept().await.unwrap();
-        let endpoint = client.endpoint().clone();
-        let remote = server.endpoint().addr();
-        let bridge =
-            tokio::spawn(async move { bridge_connection(socket, &endpoint, remote).await });
-        let mut banner = Vec::new();
-        timeout(Duration::from_secs(10), local.read_to_end(&mut banner))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(banner, b"banner");
-        local.write_all(b"after-eof").await.unwrap();
-        local.shutdown().await.unwrap();
-        assert_eq!(
-            timeout(Duration::from_secs(10), receiver)
+        timeout(Duration::from_secs(15), async {
+            const PAYLOAD_LEN: usize = 2 * 1024 * 1024 + 17;
+            let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let relay: RelayUrl = "http://127.0.0.1:9".parse().unwrap();
+            let mut server_builder = Tunnel::builder_ephemeral().await.unwrap();
+            server_builder.roost = Some(RoostConfig {
+                ssh_port: service.local_addr().unwrap().port(),
+            });
+            server_builder.relay_urls = vec![relay.clone()];
+            let server = server_builder.build().await.unwrap();
+            // Consume only the roost builder's sshd availability probe.
+            drop(service.accept().await.unwrap());
+            let mut client_builder = Tunnel::builder_ephemeral().await.unwrap();
+            client_builder.relay_urls = vec![relay];
+            let client = client_builder.build().await.unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut local = TcpStream::connect(listener.local_addr().unwrap())
                 .await
-                .unwrap()
-                .unwrap(),
-            b"after-eof"
+                .unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let (bridge, received, ()) = tokio::join!(
+                bridge_connection(socket, client.endpoint(), server.endpoint().addr()),
+                async {
+                    let (mut stream, _) = service.accept().await.unwrap();
+                    stream.write_all(&vec![b'b'; PAYLOAD_LEN]).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    let mut request = Vec::new();
+                    stream.read_to_end(&mut request).await.unwrap();
+                    request
+                },
+                async {
+                    let mut banner = Vec::new();
+                    local.read_to_end(&mut banner).await.unwrap();
+                    assert_eq!(banner, vec![b'b'; PAYLOAD_LEN]);
+                    local.write_all(&vec![b'x'; PAYLOAD_LEN]).await.unwrap();
+                    local.shutdown().await.unwrap();
+                }
+            );
+            bridge.unwrap();
+            assert_eq!(received, vec![b'x'; PAYLOAD_LEN]);
+            client.close().await.unwrap();
+            server.close().await.unwrap();
+        })
+        .await
+        .expect("server EOF must not truncate the subsequent large client payload");
+    }
+    // Real loopback QUIC; no relays, configured identities, or external services.
+    pub(crate) async fn connection_pair() -> (Endpoint, Endpoint, Connection, Connection) {
+        let server = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .alpns(vec![PigeonsProtocol::ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let (connection, peer) = tokio::join!(
+            client.connect(server.addr(), PigeonsProtocol::ALPN),
+            async { server.accept().await.unwrap().await }
         );
-        bridge.await.unwrap().unwrap();
-        client.close().await.unwrap();
-        server.close().await.unwrap();
+        (client, server, connection.unwrap(), peer.unwrap())
+    }
+
+    #[tokio::test]
+    async fn idle_peer_stop_interrupts_client_copy() {
+        timeout(Duration::from_secs(15), async {
+            let (client, server, connection, peer) = connection_pair().await;
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"\0").await.unwrap();
+            let (_peer_send, mut peer_recv) = peer.accept_bi().await.unwrap();
+            let (mut input, _keep_input_open) = io::duplex(16);
+            peer_recv.stop(VarInt::from_u32(9)).unwrap();
+            let error = copy_both_iroh(&mut input, &mut sink(), &mut recv, &mut send)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains('9'), "{error}");
+            client.close().await;
+            server.close().await;
+        })
+        .await
+        .expect("idle STOP must interrupt the bridge");
+    }
+
+    #[tokio::test]
+    async fn cancelled_partial_copy_resets_instead_of_finishing() {
+        use iroh::endpoint::{ReadError, ReadToEndError};
+        timeout(Duration::from_secs(15), async {
+            let (client, server, connection, peer) = connection_pair().await;
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"\0").await.unwrap();
+            let (_peer_send, mut peer_recv) = peer.accept_bi().await.unwrap();
+            let (mut input, mut producer) = io::duplex(16);
+            producer.write_all(b"partial").await.unwrap();
+            let mut output = sink();
+            {
+                let copy = copy_both_iroh(&mut input, &mut output, &mut recv, &mut send);
+                tokio::pin!(copy);
+                let mut bytes = [0; 8];
+                tokio::select! {
+                    result = &mut copy => panic!("copy ended before cancellation: {result:?}"),
+                    result = peer_recv.read_exact(&mut bytes) => result.unwrap(),
+                }
+                assert_eq!(&bytes, b"\0partial");
+            }
+            drop(send);
+            let result = peer_recv.read_to_end(32).await;
+            assert!(
+                matches!(result, Err(ReadToEndError::Read(ReadError::Reset(_)))),
+                "{result:?}"
+            );
+            // Cancelling one stream must not poison the live connection.
+            let (mut next_send, mut next_recv) = connection.open_bi().await.unwrap();
+            next_send.write_all(b"restart").await.unwrap();
+            next_send.finish().unwrap();
+            let (mut reply, mut request) = peer.accept_bi().await.unwrap();
+            assert_eq!(request.read_to_end(32).await.unwrap(), b"restart");
+            reply.write_all(b"ok").await.unwrap();
+            reply.finish().unwrap();
+            assert_eq!(next_recv.read_to_end(32).await.unwrap(), b"ok");
+            ensure_delivery(next_send.stopped().await.unwrap()).unwrap();
+            client.close().await;
+            server.close().await;
+        })
+        .await
+        .expect("cancelled copy and restarted stream must terminate");
+    }
+
+    struct FailAfterWrite {
+        bytes: Vec<u8>,
+    }
+
+    impl AsyncWrite for FailAfterWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let remaining = 7 - self.bytes.len();
+            if remaining == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected write failure",
+                )));
+            }
+            let n = remaining.min(bytes.len());
+            self.bytes.extend_from_slice(&bytes[..n]);
+            Poll::Ready(Ok(n))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_read_and_write_errors_interrupt_both_directions() {
+        timeout(Duration::from_secs(5), async {
+            for reverse in [false, true] {
+                let (ready_tx, ready_rx) = oneshot::channel();
+                ready_tx.send(()).unwrap();
+                let mut source = FailAfterPeerReads {
+                    ready: ready_rx,
+                    sent: false,
+                };
+                let (mut idle, _keep_open) = io::duplex(16);
+                let mut delivered = Vec::new();
+                let mut unused = sink();
+                let result = if reverse {
+                    copy_both(&mut idle, &mut delivered, &mut source, &mut unused).await
+                } else {
+                    copy_both(&mut source, &mut unused, &mut idle, &mut delivered).await
+                };
+                assert_eq!(result.unwrap_err().to_string(), "injected read failure");
+                assert_eq!(delivered, b"partial");
+
+                let mut source = &b"partial-payload"[..];
+                let mut writer = FailAfterWrite { bytes: Vec::new() };
+                let result = if reverse {
+                    copy_both(&mut idle, &mut writer, &mut source, &mut unused).await
+                } else {
+                    copy_both(&mut source, &mut unused, &mut idle, &mut writer).await
+                };
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+                assert_eq!(writer.bytes, b"partial");
+            }
+        })
+        .await
+        .expect("I/O failure must cancel the idle opposite direction");
+    }
+
+    #[tokio::test]
+    async fn client_partial_output_error_resets_send() {
+        use iroh::endpoint::{ReadError, ReadToEndError};
+        timeout(Duration::from_secs(15), async {
+            let (client, server, connection, peer) = connection_pair().await;
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"\0").await.unwrap();
+            let (mut peer_send, mut peer_recv) = peer.accept_bi().await.unwrap();
+            let (mut input, mut producer) = io::duplex(16);
+            producer.write_all(b"partial").await.unwrap();
+            let mut output = FailAfterWrite { bytes: Vec::new() };
+            let (result, observed) = tokio::join!(
+                copy_both_iroh(&mut input, &mut output, &mut recv, &mut send),
+                async {
+                    let mut bytes = [0; 8];
+                    peer_recv.read_exact(&mut bytes).await.unwrap();
+                    assert_eq!(&bytes, b"\0partial");
+                    peer_send.write_all(b"partial-response").await.unwrap();
+                    peer_recv.read_to_end(32).await
+                }
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(output.bytes, b"partial");
+            assert!(
+                matches!(observed, Err(ReadToEndError::Read(ReadError::Reset(_)))),
+                "{observed:?}"
+            );
+            client.close().await;
+            server.close().await;
+        })
+        .await
+        .expect("partial local output failure must reset the transport");
+    }
+
+    #[tokio::test]
+    async fn peer_reset_and_connection_close_interrupt_idle_client() {
+        timeout(Duration::from_secs(15), async {
+            for close_connection in [false, true] {
+                let (client, server, connection, peer) = connection_pair().await;
+                let (mut send, mut recv) = connection.open_bi().await.unwrap();
+                send.write_all(b"\0").await.unwrap();
+                let (mut peer_send, _peer_recv) = peer.accept_bi().await.unwrap();
+                if close_connection {
+                    peer.close(VarInt::from_u32(8), b"test close");
+                } else {
+                    peer_send.reset(VarInt::from_u32(7)).unwrap();
+                }
+                let (mut input, _keep_open) = io::duplex(16);
+                assert!(
+                    copy_both_iroh(&mut input, &mut sink(), &mut recv, &mut send)
+                        .await
+                        .is_err()
+                );
+                client.close().await;
+                server.close().await;
+            }
+        })
+        .await
+        .expect("peer failure must interrupt an idle local reader");
+    }
+
+    #[tokio::test]
+    async fn transport_ack_does_not_require_application_read() {
+        timeout(Duration::from_secs(15), async {
+            let (client, server, connection, peer) = connection_pair().await;
+            let (mut send, _recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"unread payload").await.unwrap();
+            let (_peer_send, mut peer_recv) = peer.accept_bi().await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(50), send.stopped())
+                    .await
+                    .is_err()
+            );
+            send.finish().unwrap();
+            // Receipt/FIN ACK is not evidence that the peer application read the bytes.
+            assert_eq!(send.stopped().await.unwrap(), None);
+            assert_eq!(peer_recv.read_to_end(32).await.unwrap(), b"unread payload");
+            client.close().await;
+            server.close().await;
+        })
+        .await
+        .expect("FIN and data should be acknowledged without application consumption");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finished_stream_waits_for_ack_or_connection_close() {
+        timeout(Duration::from_secs(15), async {
+            for close_connection in [false, true] {
+                let (client, server, connection, peer) = connection_pair().await;
+                let (mut send, _recv) = connection.open_bi().await.unwrap();
+                send.write_all(b"payload").await.unwrap();
+                let (_peer_send, mut peer_recv) = peer.accept_bi().await.unwrap();
+                send.finish().unwrap();
+                let stopped = send.stopped();
+                tokio::pin!(stopped);
+                // FIN cannot be ACKed until we yield to the current-thread transport driver.
+                poll_fn(|cx| {
+                    assert!(stopped.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                if close_connection {
+                    connection.close(VarInt::from_u32(8), b"test close");
+                    assert!(stopped.await.is_err());
+                } else {
+                    assert_eq!(peer_recv.read_to_end(32).await.unwrap(), b"payload");
+                    assert_eq!(stopped.await.unwrap(), None);
+                }
+                client.close().await;
+                server.close().await;
+            }
+        })
+        .await
+        .expect("connection termination must release pending delivery wait");
+    }
+
+    #[tokio::test]
+    async fn refused_local_service_interrupts_idle_client() {
+        timeout(Duration::from_secs(15), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let handler = PigeonsProtocol::new(listener.local_addr().unwrap().port());
+            drop(listener);
+            let (client, server, connection, peer) = connection_pair().await;
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(&PigeonsProtocol::STREAM_PREFACE)
+                .await
+                .unwrap();
+            let (mut input, _keep_open) = io::duplex(16);
+            let mut output = sink();
+            let (accepted, copied) = tokio::join!(
+                handler.accept(peer),
+                copy_both_iroh(&mut input, &mut output, &mut recv, &mut send)
+            );
+            accepted.unwrap();
+            assert!(copied.is_err());
+            client.close().await;
+            server.close().await;
+        })
+        .await
+        .expect("failed local connect must interrupt the idle client");
     }
 }
