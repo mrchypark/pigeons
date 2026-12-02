@@ -14,6 +14,7 @@ use iroh_services::ApiSecret;
 use tokio::{
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    task::JoinSet,
 };
 use tracing::warn;
 
@@ -185,11 +186,16 @@ impl Tunnel {
         self.router.shutdown().await.context("shutting down router")
     }
 
+    /// Close after the worker completes. Cancellation aborts the worker but does not
+    /// await shutdown; use `close` explicitly when awaited shutdown is required.
     pub async fn close_after(
         self,
         fut: impl Future<Output = Result<()>> + Send + 'static,
     ) -> Result<()> {
-        let ret = tokio::spawn(fut).await;
+        // Dropping close_after must abort the worker rather than detach it.
+        let mut worker = JoinSet::new();
+        worker.spawn(fut);
+        let ret = worker.join_next().await.expect("one worker was spawned");
         if let Err(e) = self.close().await {
             eprintln!("{e:#?}");
         }
@@ -380,6 +386,98 @@ mod tests {
         sync::oneshot,
         time::timeout,
     };
+
+    async fn lifecycle_tunnel() -> Tunnel {
+        let endpoint = timeout(
+            Duration::from_secs(10),
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .bind(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        Tunnel {
+            router: Router::builder(endpoint).spawn(),
+            isvc_client: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn close_after_cancellation_drops_running_worker() {
+        struct NotifyDrop(Option<oneshot::Sender<()>>);
+        impl Drop for NotifyDrop {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+
+        let tunnel = lifecycle_tunnel().await;
+        let worker_tunnel = tunnel.clone();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        let mut close = Box::pin(tunnel.clone().close_after(async move {
+            let _notify = NotifyDrop(Some(dropped_tx));
+            let _tunnel = worker_tunnel;
+            started_tx.send(()).unwrap();
+            std::future::pending::<Result<()>>().await
+        }));
+        timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                result = &mut close => panic!("worker unexpectedly finished: {result:?}"),
+                result = started_rx => result.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+        drop(close);
+        let dropped = timeout(Duration::from_secs(2), dropped_rx).await;
+        timeout(Duration::from_secs(10), tunnel.close())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dropped.is_ok(), "cancelled close_after detached its worker");
+    }
+
+    #[tokio::test]
+    async fn close_after_preserves_result_and_closes_endpoint() {
+        for fail in [false, true] {
+            let tunnel = lifecycle_tunnel().await;
+            let result = timeout(
+                Duration::from_secs(10),
+                tunnel.clone().close_after(async move {
+                    if fail {
+                        anyhow::bail!("worker failure");
+                    }
+                    Ok(())
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.is_err(), fail);
+            if fail {
+                assert_eq!(result.unwrap_err().to_string(), "worker failure");
+            }
+            assert!(tunnel.endpoint().is_closed());
+        }
+    }
+
+    #[tokio::test]
+    async fn close_after_closes_endpoint_before_resuming_panic() {
+        let tunnel = lifecycle_tunnel().await;
+        let task = tokio::spawn(tunnel.clone().close_after(async {
+            panic!("worker panic");
+        }));
+        let error = timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error.into_panic().downcast_ref::<&str>(),
+            Some(&"worker panic")
+        );
+        assert!(tunnel.endpoint().is_closed());
+    }
 
     struct FailAfterPeerReads {
         ready: oneshot::Receiver<()>,
