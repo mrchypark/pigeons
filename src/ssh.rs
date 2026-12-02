@@ -58,11 +58,6 @@ pub async fn dot_ssh_secret_key(ssh_dir: PathBuf) -> anyhow::Result<SecretKey> {
     Ok(secret_key)
 }
 
-/// Load or create the persistent identity stored in `ssh_dir` and return its endpoint ID.
-pub async fn persistent_endpoint_id(ssh_dir: PathBuf) -> anyhow::Result<PublicKey> {
-    Ok(dot_ssh_secret_key(ssh_dir).await?.public())
-}
-
 /// Decode a z32-encoded secret key.
 ///
 /// The length is checked rather than assumed: a truncated or otherwise corrupt
