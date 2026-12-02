@@ -51,6 +51,7 @@ impl ProtocolHandler for PigeonsProtocol {
                             &mut local_write,
                             &mut iroh_recv,
                             &mut iroh_send,
+                            &connection,
                         )
                         .await
                         {
@@ -109,7 +110,7 @@ mod tests {
     use std::time::Duration;
     use tokio::{io::duplex, time::timeout};
 
-    use crate::tunnel::{RoostConfig, Tunnel};
+    use crate::tunnel::{RoostConfig, Tunnel, tests::connection_pair};
     use iroh::{RelayUrl, endpoint::VarInt};
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
@@ -211,7 +212,7 @@ mod tests {
                 .finish();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let handler = PigeonsProtocol::new(listener.local_addr().unwrap().port());
-            let (client, server, connection, peer) = crate::tunnel::tests::connection_pair().await;
+            let (client, server, connection, peer) = connection_pair().await;
             let (mut send, mut recv) = connection.open_bi().await.unwrap();
             send.write_all(&PigeonsProtocol::STREAM_PREFACE)
                 .await
@@ -288,7 +289,7 @@ mod tests {
             const BANNER: &[u8] = b"SSH-2.0-pigeons-test\r\n";
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let handler = PigeonsProtocol::new(listener.local_addr().unwrap().port());
-            let (client, server, connection, peer) = crate::tunnel::tests::connection_pair().await;
+            let (client, server, connection, peer) = connection_pair().await;
             let (mut send, mut recv) = connection.open_bi().await.unwrap();
             send.write_all(&PigeonsProtocol::STREAM_PREFACE)
                 .await
@@ -331,8 +332,7 @@ mod tests {
             for preface in [b"".as_slice(), b"\x01".as_slice()] {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let handler = PigeonsProtocol::new(listener.local_addr().unwrap().port());
-                let (client, server, connection, peer) =
-                    crate::tunnel::tests::connection_pair().await;
+                let (client, server, connection, peer) = connection_pair().await;
                 let (mut send, _recv) = connection.open_bi().await.unwrap();
                 send.write_all(preface).await.unwrap();
                 send.finish().unwrap();
@@ -355,7 +355,7 @@ mod tests {
         timeout(Duration::from_secs(15), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let handler = PigeonsProtocol::new(listener.local_addr().unwrap().port());
-            let (client, server, connection, peer) = crate::tunnel::tests::connection_pair().await;
+            let (client, server, connection, peer) = connection_pair().await;
             let (mut send, mut recv) = connection.open_bi().await.unwrap();
             send.write_all(&PigeonsProtocol::STREAM_PREFACE)
                 .await
@@ -385,7 +385,7 @@ mod tests {
         timeout(Duration::from_secs(15), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let handler = PigeonsProtocol::new(listener.local_addr().unwrap().port());
-            let (client, server, connection, peer) = crate::tunnel::tests::connection_pair().await;
+            let (client, server, connection, peer) = connection_pair().await;
             let peer_control = peer.clone();
             let (mut send, mut recv) = connection.open_bi().await.unwrap();
             send.write_all(b"\0partial").await.unwrap();

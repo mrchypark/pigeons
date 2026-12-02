@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use iroh::{
     Endpoint, EndpointAddr, RelayMap, RelayUrl, SecretKey,
-    endpoint::{RelayMode, SendStream, VarInt, presets},
+    endpoint::{Connection, RecvStream, RelayMode, SendStream, VarInt, presets},
     protocol::Router,
 };
 use iroh_services::ApiSecret;
@@ -176,7 +176,14 @@ impl Tunnel {
         let mut stdin = io::stdin();
         let mut stdout = io::stdout();
 
-        copy_both_iroh(&mut stdin, &mut stdout, &mut iroh_recv, &mut iroh_send).await?;
+        copy_both_iroh(
+            &mut stdin,
+            &mut stdout,
+            &mut iroh_recv,
+            &mut iroh_send,
+            &conn,
+        )
+        .await?;
         ensure_delivery(iroh_send.stopped().await?)?;
 
         Ok(())
@@ -267,6 +274,7 @@ async fn bridge_connection(
         &mut tcp_write,
         &mut iroh_recv,
         &mut iroh_send,
+        &conn,
     )
     .await?;
     ensure_delivery(iroh_send.stopped().await?)?;
@@ -281,16 +289,16 @@ fn ensure_delivery(stopped: Option<VarInt>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn copy_both_iroh<AR, AW, BR>(
+pub(crate) async fn copy_both_iroh<AR, AW>(
     a_reader: &mut AR,
     a_writer: &mut AW,
-    b_reader: &mut BR,
+    b_reader: &mut RecvStream,
     b_writer: &mut SendStream,
+    connection: &Connection,
 ) -> io::Result<(u64, u64)>
 where
     AR: AsyncRead + Unpin,
     AW: AsyncWrite + Unpin,
-    BR: AsyncRead + Unpin,
 {
     // Dropping an unfinished SendStream otherwise sends FIN, hiding cancellation.
     struct ResetOnDrop<'a> {
@@ -310,7 +318,40 @@ where
     };
     let stopped = send.stream.stopped();
     let result = {
-        let copy = copy_both(a_reader, a_writer, b_reader, send.stream);
+        let reverse = async {
+            let mut buf = [0; 8 * 1024];
+            let mut total = 0;
+            let closed = connection.closed();
+            tokio::pin!(closed);
+            loop {
+                let n = AsyncReadExt::read(b_reader, &mut buf).await?;
+                if n == 0 {
+                    a_writer.shutdown().await?;
+                    return Ok(total);
+                }
+                let output = async {
+                    a_writer.write_all(&buf[..n]).await?;
+                    a_writer.flush().await
+                };
+                tokio::pin!(output);
+                tokio::select! {
+                    result = &mut output => result?,
+                    _ = &mut closed => {
+                        // Connection loss can leave a complete FIN and unread data buffered.
+                        let mut remaining = Vec::new();
+                        AsyncReadExt::read_to_end(b_reader, &mut remaining).await?;
+                        output.await?;
+                        a_writer.write_all(&remaining).await?;
+                        a_writer.flush().await?;
+                        a_writer.shutdown().await?;
+                        return Ok(total + n as u64 + remaining.len() as u64);
+                    },
+                }
+                total += n as u64;
+            }
+        };
+        let copy =
+            async { tokio::try_join!(copy_flush_and_shutdown(a_reader, send.stream), reverse) };
         tokio::pin!(copy);
         tokio::select! {
             result = &mut copy => result,
@@ -327,6 +368,7 @@ where
     result
 }
 
+#[cfg(test)]
 pub(crate) async fn copy_both<AR, AW, BR, BW>(
     a_reader: &mut AR,
     a_writer: &mut AW,
@@ -687,7 +729,8 @@ pub(crate) mod tests {
                 ready: ready_rx,
                 sent: false,
             };
-            let result = copy_both_iroh(&mut source, &mut sink(), &mut recv, &mut send).await;
+            let result =
+                copy_both_iroh(&mut source, &mut sink(), &mut recv, &mut send, &connection).await;
             assert_eq!(result.unwrap_err().to_string(), "injected read failure");
             drop(send);
             let observed = peer_task.await.unwrap();
@@ -791,7 +834,7 @@ pub(crate) mod tests {
             let (_peer_send, mut peer_recv) = peer.accept_bi().await.unwrap();
             let (mut input, _keep_input_open) = io::duplex(16);
             peer_recv.stop(VarInt::from_u32(9)).unwrap();
-            let error = copy_both_iroh(&mut input, &mut sink(), &mut recv, &mut send)
+            let error = copy_both_iroh(&mut input, &mut sink(), &mut recv, &mut send, &connection)
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains('9'), "{error}");
@@ -814,7 +857,8 @@ pub(crate) mod tests {
             producer.write_all(b"partial").await.unwrap();
             let mut output = sink();
             {
-                let copy = copy_both_iroh(&mut input, &mut output, &mut recv, &mut send);
+                let copy =
+                    copy_both_iroh(&mut input, &mut output, &mut recv, &mut send, &connection);
                 tokio::pin!(copy);
                 let mut bytes = [0; 8];
                 tokio::select! {
@@ -923,7 +967,7 @@ pub(crate) mod tests {
             producer.write_all(b"partial").await.unwrap();
             let mut output = FailAfterWrite { bytes: Vec::new() };
             let (result, observed) = tokio::join!(
-                copy_both_iroh(&mut input, &mut output, &mut recv, &mut send),
+                copy_both_iroh(&mut input, &mut output, &mut recv, &mut send, &connection),
                 async {
                     let mut bytes = [0; 8];
                     peer_recv.read_exact(&mut bytes).await.unwrap();
@@ -960,7 +1004,7 @@ pub(crate) mod tests {
                 }
                 let (mut input, _keep_open) = io::duplex(16);
                 assert!(
-                    copy_both_iroh(&mut input, &mut sink(), &mut recv, &mut send)
+                    copy_both_iroh(&mut input, &mut sink(), &mut recv, &mut send, &connection)
                         .await
                         .is_err()
                 );
@@ -993,6 +1037,167 @@ pub(crate) mod tests {
         })
         .await
         .expect("FIN and data should be acknowledged without application consumption");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum OutputGate {
+        Write,
+        Flush,
+        Shutdown,
+    }
+
+    struct HeldOutput {
+        gate: OutputGate,
+        entered: Option<oneshot::Sender<()>>,
+        release: oneshot::Receiver<()>,
+        released: bool,
+        bytes: Vec<u8>,
+    }
+
+    impl HeldOutput {
+        fn poll_gate(&mut self, cx: &mut Context<'_>, gate: OutputGate) -> Poll<()> {
+            if self.gate != gate || self.released {
+                return Poll::Ready(());
+            }
+            if let Some(entered) = self.entered.take() {
+                entered.send(()).unwrap();
+            }
+            std::task::ready!(Pin::new(&mut self.release).poll(cx)).unwrap();
+            self.released = true;
+            Poll::Ready(())
+        }
+    }
+
+    impl AsyncWrite for HeldOutput {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            std::task::ready!(self.poll_gate(cx, OutputGate::Write));
+            self.bytes.extend_from_slice(bytes);
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            std::task::ready!(self.poll_gate(cx, OutputGate::Flush));
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            std::task::ready!(self.poll_gate(cx, OutputGate::Shutdown));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn post_ack_output_close(gate: OutputGate, complete: bool, local: bool, code: u32) {
+        timeout(Duration::from_secs(15), async {
+            let (client, server, connection, peer) = connection_pair().await;
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"\0").await.unwrap();
+            let (mut peer_send, mut peer_recv) = peer.accept_bi().await.unwrap();
+            let upload_acked = send.stopped();
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            let mut output = HeldOutput {
+                gate,
+                entered: Some(entered_tx),
+                release: release_rx,
+                released: false,
+                bytes: Vec::new(),
+            };
+            let payload = vec![b'r'; 3 * 8192 + 17];
+            let mut input = io::empty();
+            {
+                let copy =
+                    copy_both_iroh(&mut input, &mut output, &mut recv, &mut send, &connection);
+                tokio::pin!(copy);
+                let held = async {
+                    assert_eq!(peer_recv.read_to_end(8).await.unwrap(), b"\0");
+                    assert_eq!(upload_acked.await.unwrap(), None);
+                    peer_send.write_all(&payload).await.unwrap();
+                    if complete {
+                        peer_send.finish().unwrap();
+                        assert_eq!(peer_send.stopped().await.unwrap(), None);
+                    }
+                    entered_rx.await.unwrap();
+                };
+                tokio::select! {
+                    result = &mut copy => panic!("copy ended before output barrier: {result:?}"),
+                    () = held => {}
+                }
+                if local {
+                    client.close().await;
+                } else {
+                    peer.close(VarInt::from_u32(code), b"post-ACK close");
+                }
+                connection.closed().await;
+                if complete {
+                    poll_fn(|cx| {
+                        assert!(
+                            copy.as_mut().poll(cx).is_pending(),
+                            "buffered output must drain"
+                        );
+                        Poll::Ready(())
+                    })
+                    .await;
+                    release_tx.send(()).unwrap();
+                    assert_eq!(copy.await.unwrap(), (0, payload.len() as u64));
+                } else {
+                    let result = timeout(Duration::from_secs(1), &mut copy).await;
+                    assert!(
+                        result
+                            .expect("terminal failure must interrupt held output")
+                            .is_err()
+                    );
+                    drop(release_tx);
+                }
+            }
+            if complete {
+                assert_eq!(output.bytes, payload);
+            }
+            client.close().await;
+            server.close().await;
+        })
+        .await
+        .expect("post-ACK backpressure test must terminate");
+    }
+
+    #[tokio::test]
+    async fn post_ack_peer_close_interrupts_incomplete_held_output() {
+        timeout(Duration::from_secs(15), async {
+            for gate in [OutputGate::Write, OutputGate::Flush] {
+                for code in [0, 8] {
+                    post_ack_output_close(gate, false, false, code).await;
+                }
+            }
+        })
+        .await
+        .expect("peer close must release incomplete post-ACK output");
+    }
+
+    #[tokio::test]
+    async fn post_ack_endpoint_close_interrupts_incomplete_held_output() {
+        timeout(Duration::from_secs(15), async {
+            for gate in [OutputGate::Write, OutputGate::Flush] {
+                post_ack_output_close(gate, false, true, 0).await;
+            }
+        })
+        .await
+        .expect("endpoint close must release incomplete post-ACK output");
+    }
+
+    #[tokio::test]
+    async fn post_ack_complete_transport_drains_held_output_after_close() {
+        timeout(Duration::from_secs(15), async {
+            for gate in [OutputGate::Write, OutputGate::Flush, OutputGate::Shutdown] {
+                for (local, code) in [(false, 0), (false, 8), (true, 0)] {
+                    post_ack_output_close(gate, true, local, code).await;
+                }
+            }
+        })
+        .await
+        .expect("complete post-ACK output must drain after connection retirement");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1042,7 +1247,7 @@ pub(crate) mod tests {
             let mut output = sink();
             let (accepted, copied) = tokio::join!(
                 handler.accept(peer),
-                copy_both_iroh(&mut input, &mut output, &mut recv, &mut send)
+                copy_both_iroh(&mut input, &mut output, &mut recv, &mut send, &connection)
             );
             accepted.unwrap();
             assert!(copied.is_err());
