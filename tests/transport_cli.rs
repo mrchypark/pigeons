@@ -6,7 +6,7 @@
 
 use std::{
     fs::{self, File},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
     thread,
@@ -17,7 +17,7 @@ use iroh::{
     Endpoint, EndpointAddr, SecretKey,
     endpoint::{RelayMode, presets},
 };
-use iroh_pigeons::{Config, TunnelBuilder};
+use iroh_pigeons::{Config, RoostConfig, Tunnel, TunnelBuilder};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::{sleep, timeout},
@@ -33,14 +33,21 @@ struct Fixture {
 }
 
 fn unavailable_local_address() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    assert_eq!(
-        TcpStream::connect(addr).unwrap_err().kind(),
-        std::io::ErrorKind::ConnectionRefused
-    );
-    addr
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        // Another parallel listener can claim the released port before this probe.
+        let result = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+        if matches!(&result, Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused) {
+            return addr;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "could not find a refused local TCP address: {result:?}"
+        );
+    }
 }
 
 impl Fixture {
@@ -97,6 +104,25 @@ impl Fixture {
             fs::read_to_string(self.dir.path().join(".ssh/config")).unwrap(),
             SSH_CONFIG
         );
+    }
+
+    async fn tunnel(&self, roost: Option<RoostConfig>) -> Tunnel {
+        timeout(
+            BOUND,
+            TunnelBuilder {
+                roost,
+                secret_key: SecretKey::generate(),
+                relay_urls: vec![self.relay.parse().unwrap()],
+                isvc_api_secret: None,
+                config: Config {
+                    telemetry_enabled: Some(false),
+                },
+            }
+            .build(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
     }
 }
 
@@ -393,16 +419,7 @@ async fn public_api_honors_direct_endpoint_address_and_cancellation() {
         .with_writer(File::create(&trace_path).unwrap())
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    let builder = TunnelBuilder {
-        roost: None,
-        secret_key: SecretKey::generate(),
-        relay_urls: vec![fixture.relay.parse().unwrap()],
-        isvc_api_secret: None,
-        config: Config {
-            telemetry_enabled: Some(false),
-        },
-    };
-    let client = timeout(BOUND, builder.build()).await.unwrap().unwrap();
+    let client = fixture.tunnel(None).await;
     let server = timeout(
         BOUND,
         Endpoint::builder(presets::N0)
@@ -467,5 +484,105 @@ async fn public_api_honors_direct_endpoint_address_and_cancellation() {
     assert_eq!(
         TcpStream::connect(addr).unwrap_err().kind(),
         std::io::ErrorKind::ConnectionRefused
+    );
+}
+
+#[tokio::test]
+async fn public_api_wrong_endpoint_identity_never_opens_local_ssh() {
+    let fixture = Fixture::new();
+    let ssh = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh_addr = ssh.local_addr().unwrap();
+    let server = fixture
+        .tunnel(Some(RoostConfig {
+            ssh_port: ssh_addr.port(),
+        }))
+        .await;
+    // Discard only the builder's deliberate sshd availability probe.
+    drop(timeout(BOUND, ssh.accept()).await.unwrap().unwrap());
+    let client = fixture.tunnel(None).await;
+    let socket = server
+        .endpoint()
+        .bound_sockets()
+        .into_iter()
+        .find(|addr| addr.is_ipv4())
+        .unwrap();
+    let wrong_id = SecretKey::generate().public();
+    assert_ne!(wrong_id, server.endpoint().id());
+    let direct =
+        EndpointAddr::new(wrong_id).with_ip_addr(SocketAddr::from(([127, 0, 0, 1], socket.port())));
+
+    let result = timeout(BOUND, client.fly_stdio(direct)).await;
+    let ssh_accepted = timeout(Duration::from_millis(100), ssh.accept())
+        .await
+        .is_ok();
+    timeout(BOUND, client.close()).await.unwrap().unwrap();
+    timeout(BOUND, server.close()).await.unwrap().unwrap();
+    assert!(client.endpoint().is_closed());
+    assert!(server.endpoint().is_closed());
+    drop(ssh);
+    drop(TcpListener::bind(ssh_addr).unwrap());
+
+    assert!(
+        !ssh_accepted,
+        "wrong identity reached the local SSH service"
+    );
+    let error = result
+        .expect("identity mismatch should fail the Iroh handshake within the test bound")
+        .expect_err("wrong identity must not establish a Pigeons stdio bridge");
+    assert!(
+        error
+            .downcast_ref::<iroh::endpoint::ConnectError>()
+            .is_some(),
+        "expected an Iroh connection error, got: {error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains("invalid peer certificate"),
+        "expected identity authentication failure, got: {error:#}"
+    );
+    eprintln!("wrong endpoint identity rejected: {error:#}");
+}
+
+#[tokio::test]
+async fn public_api_unusable_direct_address_cannot_connect() {
+    let fixture = Fixture::new();
+    let client = fixture.tunnel(None).await;
+    let ssh = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh_addr = ssh.local_addr().unwrap();
+    let server = fixture
+        .tunnel(Some(RoostConfig {
+            ssh_port: ssh_addr.port(),
+        }))
+        .await;
+    drop(timeout(BOUND, ssh.accept()).await.unwrap().unwrap());
+    // Reserve a UDP sink so port reuse cannot accidentally supply an Iroh peer.
+    let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+    sink.set_nonblocking(true).unwrap();
+    let direct = EndpointAddr::new(server.endpoint().id())
+        .with_ip_addr(sink_addr)
+        .with_relay_url(fixture.relay.parse().unwrap());
+
+    // Bound only the caller: an unreachable address need not fail promptly.
+    let result = timeout(BOUND, client.endpoint().connect(direct, b"/pigeons/1")).await;
+    let datagram = sink.recv_from(&mut [0; 2048]);
+    let connected = matches!(&result, Ok(Ok(_)));
+    eprintln!("unusable direct address result: {result:?}; UDP sink: {datagram:?}");
+    drop(result);
+    timeout(BOUND, client.close()).await.unwrap().unwrap();
+    timeout(BOUND, server.close()).await.unwrap().unwrap();
+    assert!(client.endpoint().is_closed());
+    assert!(server.endpoint().is_closed());
+    drop(ssh);
+    drop(TcpListener::bind(ssh_addr).unwrap());
+    drop(sink);
+    drop(UdpSocket::bind(sink_addr).unwrap());
+
+    assert!(
+        !connected,
+        "unusable direct address established a connection"
+    );
+    assert!(
+        datagram.is_ok(),
+        "no UDP attempt reached the sink: {datagram:?}"
     );
 }
