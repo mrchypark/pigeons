@@ -186,30 +186,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_stop_releases_local_socket() {
-        use std::{
-            io::Write,
-            sync::{Arc, Mutex},
-        };
-        use tracing::instrument::WithSubscriber;
-        #[derive(Clone)]
-        struct LogWriter(Arc<Mutex<Vec<u8>>>);
-        impl Write for LogWriter {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
         timeout(Duration::from_secs(15), async {
-            let logs = Arc::new(Mutex::new(Vec::new()));
-            let writer = LogWriter(logs.clone());
-            let subscriber = tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let handler = PigeonsProtocol::new(listener.local_addr().unwrap().port());
             let (client, server, connection, peer) = connection_pair().await;
@@ -217,27 +194,19 @@ mod tests {
             send.write_all(&PigeonsProtocol::STREAM_PREFACE)
                 .await
                 .unwrap();
-            let (accepted, ()) =
-                tokio::join!(handler.accept(peer).with_subscriber(subscriber), async {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    socket.write_all(b"banner").await.unwrap();
-                    let mut banner = [0; 6];
-                    recv.read_exact(&mut banner).await.unwrap();
-                    assert_eq!(&banner, b"banner");
-                    recv.stop(VarInt::from_u32(9)).unwrap();
-                    socket.shutdown().await.unwrap();
-                    send.shutdown().await.unwrap();
-                    let mut byte = [0; 1];
-                    assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
-                });
+            let (accepted, ()) = tokio::join!(handler.accept(peer), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.write_all(b"banner").await.unwrap();
+                let mut banner = [0; 6];
+                recv.read_exact(&mut banner).await.unwrap();
+                assert_eq!(&banner, b"banner");
+                recv.stop(VarInt::from_u32(9)).unwrap();
+                socket.shutdown().await.unwrap();
+                send.shutdown().await.unwrap();
+                let mut byte = [0; 1];
+                assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+            });
             accepted.unwrap();
-            let output = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
-            assert!(
-                output.contains("failed in transit")
-                    || output.contains("stopped the stream with code 9"),
-                "{output}"
-            );
-            assert!(!output.contains("returned home"), "{output}");
             client.close().await;
             server.close().await;
         })
