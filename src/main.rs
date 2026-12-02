@@ -14,6 +14,7 @@ use iroh_pigeons::{
 use tokio::{
     fs,
     io::{self as async_io, AsyncBufRead, AsyncBufReadExt, BufReader},
+    runtime::Runtime,
     signal,
 };
 
@@ -251,7 +252,7 @@ async fn report_service_telemetry() {
 }
 
 fn main() -> anyhow::Result<()> {
-    let runtime = tokio::runtime::Runtime::new()?;
+    let runtime = Runtime::new()?;
     let result = runtime.block_on(run());
     // Command cleanup is awaited, but an idle stdin blocking read cannot be cancelled.
     runtime.shutdown_background();

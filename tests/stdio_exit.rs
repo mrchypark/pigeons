@@ -1,8 +1,10 @@
 #![cfg(unix)]
 
 use std::{
+    env::var_os,
     fs::{self, File},
     process::{Child, Command, ExitStatus, Stdio},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -24,7 +26,7 @@ impl Drop for Process {
         let deadline = Instant::now() + Duration::from_secs(5);
         while self.0.try_wait().unwrap().is_none() {
             assert!(Instant::now() < deadline, "child was not reaped after kill");
-            std::thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -74,8 +76,7 @@ async fn stdio_exit(fail: bool) {
     let error = dir.path().join("stderr");
     let mut child = Process(
         Command::new(
-            std::env::var_os("PIGEONS_TEST_BINARY")
-                .unwrap_or_else(|| env!("CARGO_BIN_EXE_pigeons").into()),
+            var_os("PIGEONS_TEST_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_pigeons").into()),
         )
         .args(["fly", "--stdio", "--relay-url", "http://127.0.0.1:9"])
         .arg(peer.id().to_string())

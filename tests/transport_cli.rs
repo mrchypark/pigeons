@@ -6,22 +6,25 @@
 
 use std::{
     fs::{self, File},
+    io::ErrorKind,
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
 use iroh::{
     Endpoint, EndpointAddr, SecretKey,
-    endpoint::{RelayMode, presets},
+    endpoint::{ConnectError, RelayMode, presets},
 };
 use iroh_pigeons::{Config, RoostConfig, Tunnel, TunnelBuilder};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream},
     time::{sleep, timeout},
 };
+use tracing::subscriber::set_default;
 
 const BOUND: Duration = Duration::from_secs(15);
 const SSH_CONFIG: &str = "Host untouched\n    HostName 127.0.0.1\n";
@@ -40,7 +43,7 @@ fn unavailable_local_address() -> SocketAddr {
         drop(listener);
         // Another parallel listener can claim the released port before this probe.
         let result = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
-        if matches!(&result, Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused) {
+        if matches!(&result, Err(error) if error.kind() == ErrorKind::ConnectionRefused) {
             return addr;
         }
         assert!(
@@ -133,7 +136,7 @@ struct OwnedProcess {
 }
 
 impl OwnedProcess {
-    fn output(&self, status: std::process::ExitStatus) -> Output {
+    fn output(&self, status: ExitStatus) -> Output {
         Output {
             status,
             stdout: fs::read(&self.stdout).unwrap(),
@@ -385,7 +388,7 @@ fn fly_cancellation_exits_cleanly_and_releases_its_listener() {
     );
     assert_eq!(
         TcpStream::connect(addr).unwrap_err().kind(),
-        std::io::ErrorKind::ConnectionRefused
+        ErrorKind::ConnectionRefused
     );
     fixture.unchanged_ssh_config();
 }
@@ -418,7 +421,7 @@ async fn public_api_honors_direct_endpoint_address_and_cancellation() {
         .with_max_level(tracing::Level::INFO)
         .with_writer(File::create(&trace_path).unwrap())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = set_default(subscriber);
     let client = fixture.tunnel(None).await;
     let server = timeout(
         BOUND,
@@ -448,7 +451,7 @@ async fn public_api_honors_direct_endpoint_address_and_cancellation() {
             }
             sleep(Duration::from_millis(10)).await;
         };
-        let mut local = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut local = AsyncTcpStream::connect(addr).await.unwrap();
         local.write_all(b"direct-address-payload").await.unwrap();
         local.shutdown().await.unwrap();
         let connection = server.accept().await.unwrap().await.unwrap();
@@ -483,14 +486,14 @@ async fn public_api_honors_direct_endpoint_address_and_cancellation() {
     });
     assert_eq!(
         TcpStream::connect(addr).unwrap_err().kind(),
-        std::io::ErrorKind::ConnectionRefused
+        ErrorKind::ConnectionRefused
     );
 }
 
 #[tokio::test]
 async fn public_api_wrong_endpoint_identity_never_opens_local_ssh() {
     let fixture = Fixture::new();
-    let ssh = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
     let ssh_addr = ssh.local_addr().unwrap();
     let server = fixture
         .tunnel(Some(RoostConfig {
@@ -530,9 +533,7 @@ async fn public_api_wrong_endpoint_identity_never_opens_local_ssh() {
         .expect("identity mismatch should fail the Iroh handshake within the test bound")
         .expect_err("wrong identity must not establish a Pigeons stdio bridge");
     assert!(
-        error
-            .downcast_ref::<iroh::endpoint::ConnectError>()
-            .is_some(),
+        error.downcast_ref::<ConnectError>().is_some(),
         "expected an Iroh connection error, got: {error:#}"
     );
     assert!(
@@ -546,7 +547,7 @@ async fn public_api_wrong_endpoint_identity_never_opens_local_ssh() {
 async fn public_api_unusable_direct_address_cannot_connect() {
     let fixture = Fixture::new();
     let client = fixture.tunnel(None).await;
-    let ssh = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
     let ssh_addr = ssh.local_addr().unwrap();
     let server = fixture
         .tunnel(Some(RoostConfig {
