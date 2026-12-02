@@ -109,7 +109,10 @@ where
 mod tests {
     use super::*;
     use std::time::Duration;
-    use tokio::{io::duplex, time::timeout};
+    use tokio::{
+        io::duplex,
+        time::{sleep, timeout},
+    };
 
     use crate::tunnel::{RoostConfig, Tunnel};
     use iroh::RelayUrl;
@@ -183,6 +186,30 @@ mod tests {
 
     #[tokio::test]
     async fn peer_stop_releases_local_socket() {
+        use std::{
+            io::Write,
+            sync::{Arc, Mutex},
+        };
+        use tracing::subscriber::set_default;
+        #[derive(Clone)]
+        struct LogWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let writer = LogWriter(logs.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = set_default(subscriber);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay: RelayUrl = "http://127.0.0.1:9".parse().unwrap();
         let mut server_builder = Tunnel::builder_ephemeral().await.unwrap();
@@ -232,6 +259,26 @@ mod tests {
                 .unwrap(),
             0
         );
+        let output = timeout(Duration::from_secs(10), async {
+            loop {
+                let output = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+                if output.contains("failed in transit")
+                    || output.contains("stopped the stream with code 9")
+                    || output.contains("returned home")
+                {
+                    break output;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("server should report the stopped stream");
+        assert!(
+            output.contains("failed in transit")
+                || output.contains("stopped the stream with code 9"),
+            "{output}"
+        );
+        assert!(!output.contains("returned home"), "{output}");
         client.close().await.unwrap();
         server.close().await.unwrap();
     }

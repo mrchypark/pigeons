@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use iroh::{
     Endpoint, EndpointAddr, RelayMap, RelayUrl, SecretKey,
-    endpoint::{RelayMode, VarInt, presets},
+    endpoint::{RelayMode, SendStream, VarInt, presets},
     protocol::Router,
 };
 use iroh_services::ApiSecret;
@@ -175,7 +175,7 @@ impl Tunnel {
         let mut stdin = io::stdin();
         let mut stdout = io::stdout();
 
-        copy_both(&mut stdin, &mut stdout, &mut iroh_recv, &mut iroh_send).await?;
+        copy_both_client(&mut stdin, &mut stdout, &mut iroh_recv, &mut iroh_send).await?;
         ensure_delivery(iroh_send.stopped().await?)?;
 
         Ok(())
@@ -249,7 +249,7 @@ async fn bridge_connection(
     iroh_send.flush().await?;
     let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
 
-    copy_both(
+    copy_both_client(
         &mut tcp_read,
         &mut tcp_write,
         &mut iroh_recv,
@@ -266,6 +266,26 @@ fn ensure_delivery(stopped: Option<VarInt>) -> Result<()> {
         return Err(anyhow!("peer stopped the stream with code {code}"));
     }
     Ok(())
+}
+
+async fn copy_both_client<AR, AW, BR>(
+    a_reader: &mut AR,
+    a_writer: &mut AW,
+    b_reader: &mut BR,
+    b_writer: &mut SendStream,
+) -> io::Result<(u64, u64)>
+where
+    AR: AsyncRead + Unpin,
+    AW: AsyncWrite + Unpin,
+    BR: AsyncRead + Unpin,
+{
+    match copy_both(a_reader, a_writer, b_reader, b_writer).await {
+        Ok(counts) => Ok(counts),
+        Err(error) => {
+            let _ = b_writer.reset(VarInt::from_u32(0));
+            Err(error)
+        }
+    }
 }
 
 pub(crate) async fn copy_both<AR, AW, BR, BW>(
@@ -349,8 +369,98 @@ fn iroh_services_api_secret(config: &Config) -> Result<Option<ApiSecret>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-    use tokio::time::timeout;
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+    use tokio::{
+        io::{ReadBuf, sink},
+        sync::oneshot,
+        time::timeout,
+    };
+
+    struct FailAfterPeerReads {
+        ready: oneshot::Receiver<()>,
+        sent: bool,
+    }
+
+    impl AsyncRead for FailAfterPeerReads {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if !self.sent {
+                self.sent = true;
+                buf.put_slice(b"partial");
+                return Poll::Ready(Ok(()));
+            }
+            match Pin::new(&mut self.ready).poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(_) => Poll::Ready(Err(io::Error::other("injected read failure"))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn client_read_error_resets_send_instead_of_clean_eof() {
+        use iroh::endpoint::{ReadError, ReadToEndError};
+        let server = Endpoint::builder(presets::N0)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![PigeonsProtocol::ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let client = Endpoint::builder(presets::N0)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let (connection, peer) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                client.connect(server.addr(), PigeonsProtocol::ALPN),
+                async { server.accept().await.unwrap().await }
+            )
+        })
+        .await
+        .unwrap();
+        let connection = connection.unwrap();
+        let peer = peer.unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&PigeonsProtocol::STREAM_PREFACE)
+            .await
+            .unwrap();
+        let (mut peer_send, mut peer_recv) = peer.accept_bi().await.unwrap();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let peer_task = tokio::spawn(async move {
+            let mut bytes = [0; 8];
+            peer_recv.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"\0partial");
+            ready_tx.send(()).unwrap();
+            let result = timeout(Duration::from_secs(10), peer_recv.read_to_end(128))
+                .await
+                .unwrap();
+            // Keep the reverse stream open until the result is observed.
+            let _ = &mut peer_send;
+            result
+        });
+        let mut source = FailAfterPeerReads {
+            ready: ready_rx,
+            sent: false,
+        };
+        let result = copy_both_client(&mut source, &mut sink(), &mut recv, &mut send).await;
+        assert_eq!(result.unwrap_err().to_string(), "injected read failure");
+        drop(send);
+        let observed = peer_task.await.unwrap();
+        assert!(
+            matches!(observed, Err(ReadToEndError::Read(ReadError::Reset(_)))),
+            "{observed:?}"
+        );
+        client.close().await;
+        server.close().await;
+    }
 
     #[test]
     fn stopped_stream_is_not_successful_delivery() {
