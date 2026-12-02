@@ -361,7 +361,10 @@ async fn main() -> anyhow::Result<()> {
                 .await
         }
         Cmd::EndpointId(args) => {
-            let key_dir = args.key_dir.unwrap_or(home_ssh_dir()?);
+            let key_dir = match args.key_dir {
+                Some(key_dir) => key_dir,
+                None => home_ssh_dir()?,
+            };
             println!("{}", persistent_endpoint_id(key_dir).await?);
             Ok(())
         }
