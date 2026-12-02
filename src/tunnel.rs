@@ -452,7 +452,7 @@ pub(crate) mod tests {
     use super::*;
     use iroh::{endpoint::Connection, protocol::ProtocolHandler};
     use std::{
-        future::{Future, poll_fn},
+        future::{Future, pending, poll_fn},
         pin::Pin,
         task::{Context, Poll},
         time::Duration,
@@ -496,7 +496,7 @@ pub(crate) mod tests {
             let _notify = NotifyDrop(Some(dropped_tx));
             let _tunnel = worker_tunnel;
             started_tx.send(()).unwrap();
-            std::future::pending::<Result<()>>().await
+            pending::<Result<()>>().await
         }));
         timeout(Duration::from_secs(10), async {
             tokio::select! {
