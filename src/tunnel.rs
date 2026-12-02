@@ -186,8 +186,15 @@ impl Tunnel {
         self.router.shutdown().await.context("shutting down router")
     }
 
-    /// Close after the worker completes. Cancellation aborts the worker but does not
-    /// await shutdown; use `close` explicitly when awaited shutdown is required.
+    /// Await [`Self::close`] after the worker returns (including errors), or before
+    /// resuming a worker panic. Shutdown errors are printed; the worker result is preserved.
+    ///
+    /// Dropping this future requests abortion of only the direct worker; it cannot
+    /// await shutdown. In particular, `fly` spawns detached per-connection bridges:
+    /// cancellation releases its listener but active bridges can outlive the worker
+    /// while a `Tunnel` or `Endpoint` clone keeps the endpoint alive. Callers that may
+    /// cancel must retain a `Tunnel` clone and explicitly await `tunnel.close().await`
+    /// afterward to close the endpoint and release active connections.
     pub async fn close_after(
         self,
         fut: impl Future<Output = Result<()>> + Send + 'static,
@@ -464,6 +471,110 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert!(dropped.is_ok(), "cancelled close_after detached its worker");
+    }
+
+    #[tokio::test]
+    async fn close_after_cancellation_requires_explicit_close_for_active_bridge() {
+        let tunnel = lifecycle_tunnel().await;
+        let server = timeout(
+            Duration::from_secs(10),
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .unwrap()
+                .alpns(vec![PigeonsProtocol::ALPN.to_vec()])
+                .bind(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let result = timeout(Duration::from_secs(15), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let worker_tunnel = tunnel.clone();
+            let remote = server.addr();
+            let (worker_lifetime, worker_dropped) = oneshot::channel::<()>();
+            let mut close = Box::pin(tunnel.clone().close_after(async move {
+                let _worker_lifetime = worker_lifetime;
+                // Use fly's actual accept loop with an observable listener address.
+                prepare_pigeon(worker_tunnel.endpoint().clone(), listener, remote).await
+            }));
+            let mut local = TcpStream::connect(addr).await?;
+            local.write_all(b"before").await?;
+            let (peer, (mut send, mut recv)) = tokio::select! {
+                result = &mut close => anyhow::bail!("accept loop ended early: {result:?}"),
+                accepted = async {
+                    let peer = server.accept().await
+                        .ok_or_else(|| anyhow!("server stopped accepting"))?.await?;
+                    let streams = peer.accept_bi().await?;
+                    Ok::<_, anyhow::Error>((peer, streams))
+                } => accepted?,
+            };
+            let mut request = [0; 7];
+            recv.read_exact(&mut request).await?;
+            anyhow::ensure!(
+                &request == b"\0before",
+                "bridge did not deliver the request"
+            );
+            send.write_all(b"ready").await?;
+            let mut response = [0; 5];
+            local.read_exact(&mut response).await?;
+            anyhow::ensure!(&response == b"ready", "bridge did not deliver the response");
+
+            drop(close);
+            anyhow::ensure!(
+                worker_dropped.await.is_err(),
+                "direct worker was not dropped"
+            );
+            // Rebinding proves the cancelled worker released the listening socket.
+            drop(TcpListener::bind(addr).await?);
+            anyhow::ensure!(
+                !tunnel.endpoint().is_closed(),
+                "retained endpoint closed early"
+            );
+            anyhow::ensure!(
+                peer.close_reason().is_none(),
+                "active connection closed early"
+            );
+
+            local.write_all(b"after").await?;
+            let mut after = [0; 5];
+            recv.read_exact(&mut after).await?;
+            anyhow::ensure!(
+                &after == b"after",
+                "detached bridge did not survive cancellation"
+            );
+            send.write_all(b"alive").await?;
+            local.read_exact(&mut response).await?;
+            anyhow::ensure!(
+                &response == b"alive",
+                "reverse bridge did not survive cancellation"
+            );
+
+            // Keep local input live and idle: no TCP shutdown or peer FIN triggers cleanup.
+            tunnel.close().await?;
+            anyhow::ensure!(
+                tunnel.endpoint().is_closed(),
+                "explicit close left endpoint open"
+            );
+            let _ = peer.closed().await;
+            let mut byte = [0];
+            anyhow::ensure!(
+                matches!(local.read(&mut byte).await, Ok(0) | Err(_)),
+                "explicit close did not release the active local socket"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        // Also shut down both endpoints if the bounded exercise fails or times out.
+        let client_closed = timeout(Duration::from_secs(10), tunnel.close()).await;
+        let server_closed = timeout(Duration::from_secs(10), server.close()).await;
+        client_closed.unwrap().unwrap();
+        server_closed.unwrap();
+        result
+            .expect("active bridge lifecycle must terminate")
+            .unwrap();
     }
 
     #[tokio::test]
