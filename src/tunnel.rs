@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use iroh::{
     Endpoint, EndpointAddr, RelayMap, RelayUrl, SecretKey,
-    endpoint::{RelayMode, presets},
+    endpoint::{RelayMode, VarInt, presets},
     protocol::Router,
 };
 use iroh_services::ApiSecret;
@@ -176,7 +176,7 @@ impl Tunnel {
         let mut stdout = io::stdout();
 
         copy_both(&mut stdin, &mut stdout, &mut iroh_recv, &mut iroh_send).await?;
-        iroh_send.stopped().await?;
+        ensure_delivery(iroh_send.stopped().await?)?;
 
         Ok(())
     }
@@ -256,8 +256,15 @@ async fn bridge_connection(
         &mut iroh_send,
     )
     .await?;
-    iroh_send.stopped().await?;
+    ensure_delivery(iroh_send.stopped().await?)?;
 
+    Ok(())
+}
+
+fn ensure_delivery(stopped: Option<VarInt>) -> Result<()> {
+    if let Some(code) = stopped {
+        return Err(anyhow!("peer stopped the stream with code {code}"));
+    }
     Ok(())
 }
 
@@ -344,6 +351,12 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::timeout;
+
+    #[test]
+    fn stopped_stream_is_not_successful_delivery() {
+        assert!(ensure_delivery(Some(VarInt::from_u32(7))).is_err());
+        assert!(ensure_delivery(None).is_ok());
+    }
 
     #[tokio::test]
     async fn client_can_send_after_server_eof() {

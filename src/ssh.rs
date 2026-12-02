@@ -43,7 +43,18 @@ pub async fn dot_ssh_secret_key(ssh_dir: PathBuf) -> anyhow::Result<SecretKey> {
         }
         Err(error) => return Err(error.into()),
     };
-    fs::write(&pub_key, z32::encode(secret_key.public().as_bytes())).await?;
+    let public = z32::encode(secret_key.public().as_bytes());
+    let needs_write = match fs::read(&pub_key).await {
+        Ok(existing) => existing != public.as_bytes(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error.into()),
+    };
+    if needs_write {
+        let mut temp = tempfile::NamedTempFile::new_in(&ssh_dir)?;
+        temp.write_all(public.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&pub_key)?;
+    }
     Ok(secret_key)
 }
 
@@ -342,6 +353,21 @@ mod tests {
                 .unwrap(),
             z32::encode(key.public().as_bytes())
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn existing_identity_loads_from_read_only_directory() {
+        use std::{
+            fs::{Permissions, set_permissions},
+            os::unix::fs::PermissionsExt,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let key = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
+        set_permissions(dir.path(), Permissions::from_mode(0o500)).unwrap();
+        let loaded = dot_ssh_secret_key(dir.path().to_path_buf()).await;
+        set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(key.to_bytes(), loaded.unwrap().to_bytes());
     }
 
     #[tokio::test(flavor = "multi_thread")]
