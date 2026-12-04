@@ -1,0 +1,8 @@
+# Windows libtest processes stalled after compilation with parallel tests.
+# Isolate process-global state and serialize tests without changing concurrency
+# inside each test. The specific native blocking call is not yet confirmed.
+[profile.windows-ci]
+test-threads = 1
+fail-fast = false
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 2 }

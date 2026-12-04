@@ -67,6 +67,7 @@ jobs:
 
   test:
     runs-on: ${{ matrix.target.os }}
+    timeout-minutes: ${{ matrix.target.os == 'windows-latest' && 15 || 360 }}
     strategy:
       fail-fast: false
       matrix:
@@ -96,13 +97,23 @@ jobs:
           toolchain: ${{ matrix.channel }}
           targets: ${{ matrix.target.toolchain }}
       - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Install Windows test runner
+        if: runner.os == 'Windows'
+        uses: taiki-e/install-action@94c31af3204a9f15ab40b35ad084410b905bbc73 # v2.87.17
+        with:
+          tool: cargo-nextest@0.9.103
+          fallback: none
       # iroh's native cdylib otherwise auto-exports more symbols than PE permits.
       - name: Disable MinGW automatic DLL exports
         if: matrix.target.toolchain == 'x86_64-pc-windows-gnu'
         shell: bash
         run: echo "RUSTFLAGS=$RUSTFLAGS -C link-arg=-Wl,--exclude-all-symbols" >> "$GITHUB_ENV"
       - name: cargo test
+        if: runner.os != 'Windows'
         run: cargo test --locked --workspace --all-features --bins --tests --examples --target ${{ matrix.target.toolchain }}
+      - name: cargo nextest (isolated Windows tests)
+        if: runner.os == 'Windows'
+        run: cargo nextest run --config-file .github/nextest.toml --profile windows-ci --locked --workspace --all-features --lib --bins --tests --examples --target ${{ matrix.target.toolchain }}
 
   # Checks correct runtime deps and features are requested by not including dev-dependencies.
   check-deps:
