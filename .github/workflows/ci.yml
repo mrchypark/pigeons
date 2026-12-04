@@ -97,7 +97,7 @@ jobs:
           targets: ${{ matrix.target.toolchain }}
       - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: cargo test
-        run: cargo test --locked --workspace --all-features --bins --tests --examples
+        run: cargo test --locked --workspace --all-features --bins --tests --examples --target ${{ matrix.target.toolchain }}
 
   # Checks correct runtime deps and features are requested by not including dev-dependencies.
   check-deps:

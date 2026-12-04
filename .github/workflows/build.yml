@@ -22,15 +22,15 @@ jobs:
       matrix:
         platform:
           - name: Linux x86_64 (musl)
-            runs-on: [self-hosted, linux, X64]
+            runs-on: ubuntu-latest
             target: x86_64-unknown-linux-musl
             ext: ""
           - name: Windows x86_64 (MSVC)
-            runs-on: [self-hosted, windows, X64]
+            runs-on: windows-latest
             target: x86_64-pc-windows-msvc
             ext: ".exe"
           - name: macOS ARM64
-            runs-on: [self-hosted, macOS, ARM64]
+            runs-on: macOS-latest
             target: aarch64-apple-darwin
             ext: ""
 
@@ -54,6 +54,12 @@ jobs:
           rustup toolchain install stable
           rustup default stable
           rustup target add ${{ matrix.platform.target }}
+
+      - name: Ensure musl support
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
 
       - name: Build (unix)
         if: runner.os != 'Windows'
@@ -123,15 +129,15 @@ jobs:
       matrix:
         platform:
           - name: Linux x86_64 (musl)
-            runs-on: [self-hosted, linux, X64]
+            runs-on: ubuntu-latest
             target: x86_64-unknown-linux-musl
             ext: ".linux"
           - name: Windows x86_64 (MSVC)
-            runs-on: [self-hosted, windows, X64]
+            runs-on: windows-latest
             target: x86_64-pc-windows-msvc
             ext: ".exe"
           - name: macOS ARM64
-            runs-on: [self-hosted, macOS, ARM64]
+            runs-on: macOS-latest
             target: aarch64-apple-darwin
             ext: ".macos"
 
@@ -187,7 +193,7 @@ jobs:
           SERVER_PID=$!
 
           echo "Waiting for roost to be ready..."
-          for i in {1..30}; do
+          for _ in {1..30}; do
             if grep -q 'roost is running' server_output.txt 2>/dev/null; then
               echo "Roost is ready"
               break
