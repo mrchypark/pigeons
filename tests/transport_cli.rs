@@ -7,7 +7,7 @@
 use std::{
     fs::{self, File},
     io::ErrorKind,
-    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{SocketAddr, TcpListener, UdpSocket},
     path::PathBuf,
     process::{Child, Command, ExitStatus, Output, Stdio},
     thread,
@@ -21,7 +21,7 @@ use iroh::{
 use iroh_pigeons::{Config, RoostConfig, Tunnel, TunnelBuilder};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream},
+    net::{TcpListener as AsyncTcpListener, TcpSocket, TcpStream as AsyncTcpStream},
     time::{sleep, timeout},
 };
 use tracing::subscriber::set_default;
@@ -32,25 +32,15 @@ const SSH_CONFIG: &str = "Host untouched\n    HostName 127.0.0.1\n";
 struct Fixture {
     dir: tempfile::TempDir,
     relay: String,
+    relay_socket: TcpSocket,
     serial: usize,
 }
 
-fn unavailable_local_address() -> SocketAddr {
-    let deadline = Instant::now() + BOUND;
-    loop {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        // Another parallel listener can claim the released port before this probe.
-        let result = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
-        if matches!(&result, Err(error) if error.kind() == ErrorKind::ConnectionRefused) {
-            return addr;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "could not find a refused local TCP address: {result:?}"
-        );
-    }
+fn unavailable_local_socket() -> TcpSocket {
+    // Probing a released port can connect to an unrelated parallel test.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    socket
 }
 
 impl Fixture {
@@ -66,9 +56,11 @@ impl Fixture {
         }
         fs::create_dir(dir.path().join(".ssh")).unwrap();
         fs::write(dir.path().join(".ssh/config"), SSH_CONFIG).unwrap();
+        let relay_socket = unavailable_local_socket();
         Self {
             dir,
-            relay: format!("http://{}", unavailable_local_address()),
+            relay: format!("http://{}", relay_socket.local_addr().unwrap()),
+            relay_socket,
             serial: 0,
         }
     }
@@ -286,7 +278,15 @@ fn direct_address_cli_option_is_not_supported() {
 fn unavailable_local_ssh_target_is_an_error() {
     let mut fixture = Fixture::new();
     let relay = fixture.relay.clone();
-    let port = unavailable_local_address().port().to_string();
+    let ssh_socket = unavailable_local_socket();
+    let ssh_addr = ssh_socket.local_addr().unwrap();
+    for addr in [fixture.relay_socket.local_addr().unwrap(), ssh_addr] {
+        assert_eq!(
+            TcpListener::bind(addr).unwrap_err().kind(),
+            ErrorKind::AddrInUse
+        );
+    }
+    let port = ssh_addr.port().to_string();
     failed(
         &fixture.run(&[
             "roost",
@@ -386,10 +386,8 @@ fn fly_cancellation_exits_cleanly_and_releases_its_listener() {
         !String::from_utf8_lossy(&output.stderr).contains("Error:"),
         "{output:?}"
     );
-    assert_eq!(
-        TcpStream::connect(addr).unwrap_err().kind(),
-        ErrorKind::ConnectionRefused
-    );
+    let released_socket = TcpSocket::new_v4().unwrap();
+    released_socket.bind(addr).unwrap();
     fixture.unchanged_ssh_config();
 }
 
@@ -484,10 +482,8 @@ async fn public_api_honors_direct_endpoint_address_and_cancellation() {
             fs::read_to_string(&trace_path).unwrap()
         )
     });
-    assert_eq!(
-        TcpStream::connect(addr).unwrap_err().kind(),
-        ErrorKind::ConnectionRefused
-    );
+    let released_socket = TcpSocket::new_v4().unwrap();
+    released_socket.bind(addr).unwrap();
 }
 
 #[tokio::test]
@@ -515,9 +511,15 @@ async fn public_api_wrong_endpoint_identity_never_opens_local_ssh() {
         EndpointAddr::new(wrong_id).with_ip_addr(SocketAddr::from(([127, 0, 0, 1], socket.port())));
 
     let result = timeout(BOUND, client.fly_stdio(direct)).await;
-    let ssh_accepted = timeout(Duration::from_millis(100), ssh.accept())
-        .await
-        .is_ok();
+    let ssh_observation = match timeout(Duration::from_millis(100), ssh.accept()).await {
+        Ok(Ok((stream, peer))) => {
+            drop(stream);
+            Ok(Some(peer))
+        }
+        Ok(Err(error)) => Err(error),
+        Err(_) => Ok(None),
+    };
+    eprintln!("wrong endpoint Iroh result: {result:?}; SSH observation: {ssh_observation:?}");
     timeout(BOUND, client.close()).await.unwrap().unwrap();
     timeout(BOUND, server.close()).await.unwrap().unwrap();
     assert!(client.endpoint().is_closed());
@@ -525,9 +527,10 @@ async fn public_api_wrong_endpoint_identity_never_opens_local_ssh() {
     drop(ssh);
     drop(TcpListener::bind(ssh_addr).unwrap());
 
+    let ssh_peer = ssh_observation.expect("failed observing the local SSH listener");
     assert!(
-        !ssh_accepted,
-        "wrong identity reached the local SSH service"
+        ssh_peer.is_none(),
+        "wrong identity reached the local SSH service from {ssh_peer:?}; Iroh result: {result:?}"
     );
     let error = result
         .expect("identity mismatch should fail the Iroh handshake within the test bound")
