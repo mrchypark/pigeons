@@ -92,11 +92,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    use iroh::RelayUrl;
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
     use super::*;
     use crate::tunnel::{RoostConfig, Tunnel};
-    use iroh::RelayUrl;
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn stream_preface_is_required_and_consumed() {
