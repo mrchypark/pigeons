@@ -53,7 +53,16 @@ pub async fn dot_ssh_secret_key(ssh_dir: PathBuf) -> anyhow::Result<SecretKey> {
         let mut temp = tempfile::NamedTempFile::new_in(&ssh_dir)?;
         temp.write_all(public.as_bytes())?;
         temp.as_file().sync_all()?;
-        temp.persist(&pub_key)?;
+        // Concurrent creators must not replace an already-published Windows file.
+        match temp.into_temp_path().persist_noclobber(&pub_key) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::read(&pub_key).await? != public.as_bytes() {
+                    error.path.persist(&pub_key)?;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(secret_key)
 }
@@ -350,6 +359,22 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mismatched_public_key_is_repaired_without_changing_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
+        let public_path = dir.path().join("pigeons_ed25519.pub");
+        fs::write(&public_path, "stale public key").await.unwrap();
+
+        let loaded = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
+
+        assert_eq!(key.to_bytes(), loaded.to_bytes());
+        assert_eq!(
+            fs::read_to_string(public_path).await.unwrap(),
+            z32::encode(key.public().as_bytes())
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn existing_identity_loads_from_read_only_directory() {
@@ -385,6 +410,12 @@ mod tests {
                 .await
                 .unwrap()
                 .to_bytes()
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("pigeons_ed25519.pub"))
+                .await
+                .unwrap(),
+            z32::encode(first.public().as_bytes())
         );
     }
 
