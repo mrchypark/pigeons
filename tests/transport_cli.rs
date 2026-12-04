@@ -387,6 +387,7 @@ fn fly_cancellation_exits_cleanly_and_releases_its_listener() {
         "{output:?}"
     );
     let released_socket = TcpSocket::new_v4().unwrap();
+    released_socket.set_reuseaddr(true).unwrap();
     released_socket.bind(addr).unwrap();
     fixture.unchanged_ssh_config();
 }
@@ -483,6 +484,7 @@ async fn public_api_honors_direct_endpoint_address_and_cancellation() {
         )
     });
     let released_socket = TcpSocket::new_v4().unwrap();
+    released_socket.set_reuseaddr(true).unwrap();
     released_socket.bind(addr).unwrap();
 }
 
