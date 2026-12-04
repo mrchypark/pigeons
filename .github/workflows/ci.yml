@@ -96,6 +96,11 @@ jobs:
           toolchain: ${{ matrix.channel }}
           targets: ${{ matrix.target.toolchain }}
       - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # iroh's native cdylib otherwise auto-exports more symbols than PE permits.
+      - name: Disable MinGW automatic DLL exports
+        if: matrix.target.toolchain == 'x86_64-pc-windows-gnu'
+        shell: bash
+        run: echo "RUSTFLAGS=$RUSTFLAGS -C link-arg=-Wl,--exclude-all-symbols" >> "$GITHUB_ENV"
       - name: cargo test
         run: cargo test --locked --workspace --all-features --bins --tests --examples --target ${{ matrix.target.toolchain }}
 
