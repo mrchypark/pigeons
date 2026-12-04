@@ -449,19 +449,21 @@ fn iroh_services_api_secret(config: &Config) -> Result<Option<ApiSecret>> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
-    use iroh::{endpoint::Connection, protocol::ProtocolHandler};
     use std::{
         future::{Future, pending, poll_fn},
         pin::Pin,
         task::{Context, Poll},
         time::Duration,
     };
+
+    use iroh::{endpoint::Connection, protocol::ProtocolHandler};
     use tokio::{
         io::{ReadBuf, sink},
         sync::oneshot,
         time::timeout,
     };
+
+    use super::*;
 
     async fn lifecycle_tunnel() -> Tunnel {
         let endpoint = timeout(

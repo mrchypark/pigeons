@@ -106,14 +106,17 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Duration;
-    use tokio::{io::duplex, time::timeout};
 
-    use crate::tunnel::{RoostConfig, Tunnel, tests::connection_pair};
     use iroh::{RelayUrl, endpoint::VarInt};
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::TcpListener;
+    use tokio::{
+        io::{AsyncWriteExt, duplex},
+        net::TcpListener,
+        time::timeout,
+    };
+
+    use super::*;
+    use crate::tunnel::{RoostConfig, Tunnel, tests::connection_pair};
 
     #[tokio::test]
     async fn reset_releases_local_socket_without_waiting_for_peer_stop() {
