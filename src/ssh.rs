@@ -1,6 +1,7 @@
 use std::{
     fmt,
-    path::{Path, PathBuf},
+    io::{self, Write},
+    path::PathBuf,
 };
 
 use anyhow::{Context, bail};
@@ -18,72 +19,43 @@ pub async fn dot_ssh_secret_key(ssh_dir: PathBuf) -> anyhow::Result<SecretKey> {
     let pub_key = ssh_dir.join("pigeons_ed25519.pub");
     let priv_key = ssh_dir.join("pigeons_ed25519");
 
-    if !ssh_dir.exists() {
-        tracing::info!("creating ssh directory: {}", ssh_dir.display());
-        fs::create_dir_all(&ssh_dir).await?;
+    fs::create_dir_all(&ssh_dir).await?;
+    let secret_key = match fs::read(&priv_key).await {
+        Ok(encoded) => decode_secret_key(&encoded)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if fs::try_exists(&pub_key).await? && !fs::try_exists(&priv_key).await? {
+                bail!(
+                    "public key exists but secret key is missing: {}",
+                    priv_key.display()
+                );
+            }
+            let candidate = SecretKey::generate();
+            let mut temp = tempfile::NamedTempFile::new_in(&ssh_dir)?;
+            temp.write_all(z32::encode(&candidate.to_bytes()).as_bytes())?;
+            temp.as_file().sync_all()?;
+            match temp.persist_noclobber(&priv_key) {
+                Ok(_) => candidate,
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    decode_secret_key(&fs::read(&priv_key).await?)?
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let public = z32::encode(secret_key.public().as_bytes());
+    let needs_write = match fs::read(&pub_key).await {
+        Ok(existing) => existing != public.as_bytes(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error.into()),
+    };
+    if needs_write {
+        let mut temp = tempfile::NamedTempFile::new_in(&ssh_dir)?;
+        temp.write_all(public.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&pub_key)?;
     }
-
-    if pub_key.exists() && priv_key.exists() {
-        tracing::debug!("loading existing keys from {}", ssh_dir.display());
-        let secret_key = fs::read(&priv_key)
-            .await
-            .with_context(|| format!("failed to read secret key from {}", priv_key.display()))?;
-        Ok(decode_secret_key(&secret_key)
-            .with_context(|| format!("failed to load secret key from {}", priv_key.display()))?)
-    } else {
-        tracing::info!("generating new keys in {}", ssh_dir.display());
-        let secret_key = SecretKey::generate();
-        let public_key = secret_key.public();
-
-        fs::write(&pub_key, z32::encode(public_key.as_bytes())).await?;
-        write_secret_key(&priv_key, &z32::encode(&secret_key.to_bytes())).await?;
-
-        Ok(secret_key)
-    }
-}
-
-/// Load or create the persistent identity stored in `ssh_dir` and return its endpoint ID.
-pub async fn persistent_endpoint_id(ssh_dir: PathBuf) -> anyhow::Result<PublicKey> {
-    Ok(dot_ssh_secret_key(ssh_dir).await?.public())
-}
-
-/// Write the secret key, readable only by its owner on unix.
-///
-/// This key is the roost's identity, so anyone able to read it can impersonate
-/// the roost. The mode is set as the file is created rather than afterwards, so
-/// there is no window in which the key sits on disk world-readable.
-async fn write_secret_key(path: &Path, encoded: &str) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::io::AsyncWriteExt as _;
-
-        // `mode` is an inherent method on tokio's unix OpenOptions.
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .await
-            .with_context(|| format!("failed to create {}", path.display()))?;
-        file.write_all(encoded.as_bytes())
-            .await
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        // Dropping a tokio `File` does not flush it: writes are dispatched to a
-        // blocking pool and can still be in flight. Without this the key can be
-        // read back empty or truncated, and would be lost outright if the
-        // process exited here.
-        file.sync_all()
-            .await
-            .with_context(|| format!("failed to flush {}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, encoded)
-            .await
-            .with_context(|| format!("failed to write {}", path.display()))?;
-    }
-    Ok(())
+    Ok(secret_key)
 }
 
 /// Decode a z32-encoded secret key.
@@ -359,6 +331,71 @@ mod tests {
         let reloaded = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
 
         assert_eq!(generated.to_bytes(), reloaded.to_bytes());
+    }
+
+    #[tokio::test]
+    async fn missing_public_key_preserves_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
+        fs::remove_file(dir.path().join("pigeons_ed25519.pub"))
+            .await
+            .unwrap();
+        let reloaded = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
+        assert_eq!(key.to_bytes(), reloaded.to_bytes());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("pigeons_ed25519.pub"))
+                .await
+                .unwrap(),
+            z32::encode(key.public().as_bytes())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn existing_identity_loads_from_read_only_directory() {
+        use std::{
+            fs::{Permissions, set_permissions},
+            os::unix::fs::PermissionsExt,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let key = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
+        set_permissions(dir.path(), Permissions::from_mode(0o500)).unwrap();
+        let loaded = dot_ssh_secret_key(dir.path().to_path_buf()).await;
+        set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(key.to_bytes(), loaded.unwrap().to_bytes());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_creation_keeps_one_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let path = dir.path().to_path_buf();
+            tasks.push(tokio::spawn(async move {
+                dot_ssh_secret_key(path).await.unwrap()
+            }));
+        }
+        let first = tasks.remove(0).await.unwrap();
+        for task in tasks {
+            assert_eq!(first.to_bytes(), task.await.unwrap().to_bytes());
+        }
+        assert_eq!(
+            first.to_bytes(),
+            dot_ssh_secret_key(dir.path().to_path_buf())
+                .await
+                .unwrap()
+                .to_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_key_without_secret_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("pigeons_ed25519.pub"), "orphan")
+            .await
+            .unwrap();
+        assert!(dot_ssh_secret_key(dir.path().to_path_buf()).await.is_err());
+        assert!(!dir.path().join("pigeons_ed25519").exists());
     }
 
     /// The key is the roost's identity, so anyone who can read it can

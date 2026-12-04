@@ -1,3 +1,5 @@
+use std::io;
+
 use iroh::{
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
@@ -7,7 +9,7 @@ use tokio::{
     net::TcpStream,
 };
 
-use crate::tunnel::copy_both;
+use crate::tunnel::copy_both_iroh;
 
 #[derive(Debug)]
 pub(crate) struct PigeonsProtocol {
@@ -44,20 +46,32 @@ impl ProtocolHandler for PigeonsProtocol {
 
                         let (mut local_read, mut local_write) = ssh_stream.into_split();
 
-                        if let Err(error) = copy_both(
+                        if let Err(error) = copy_both_iroh(
                             &mut local_read,
                             &mut local_write,
                             &mut iroh_recv,
                             &mut iroh_send,
+                            &connection,
                         )
                         .await
                         {
                             tracing::error!("pigeon from {endpoint_id} failed in transit: {error}");
+                            return Ok(());
                         }
-                        if let Err(error) = iroh_send.stopped().await {
-                            tracing::debug!(
-                                "pigeon from {endpoint_id} closed before delivery acknowledgement: {error}"
-                            );
+                        match iroh_send.stopped().await {
+                            Ok(None) => {}
+                            Ok(Some(code)) => {
+                                tracing::error!(
+                                    "pigeon from {endpoint_id} stopped the stream with code {code}"
+                                );
+                                return Ok(());
+                            }
+                            Err(error) => {
+                                tracing::debug!(
+                                    "pigeon from {endpoint_id} closed before delivery acknowledgement: {error}"
+                                );
+                                return Ok(());
+                            }
                         }
                         tracing::info!("pigeon from {endpoint_id} returned home");
                     }
@@ -75,15 +89,15 @@ impl ProtocolHandler for PigeonsProtocol {
     }
 }
 
-async fn read_stream_preface<R>(reader: &mut R) -> std::io::Result<()>
+async fn read_stream_preface<R>(reader: &mut R) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
 {
     let mut preface = [0; PigeonsProtocol::STREAM_PREFACE.len()];
     reader.read_exact(&mut preface).await?;
     if preface != PigeonsProtocol::STREAM_PREFACE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
             "invalid pigeons stream preface",
         ));
     }
@@ -92,91 +106,298 @@ where
 
 #[cfg(test)]
 mod tests {
-    use iroh::RelayUrl;
-    use tokio::{io::AsyncWriteExt, net::TcpListener};
-
     use super::*;
-    use crate::tunnel::{RoostConfig, Tunnel};
+    use std::time::Duration;
+    use tokio::{io::duplex, time::timeout};
+
+    use crate::tunnel::{RoostConfig, Tunnel, tests::connection_pair};
+    use iroh::{RelayUrl, endpoint::VarInt};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn reset_releases_local_socket_without_waiting_for_peer_stop() {
+        timeout(Duration::from_secs(15), async {
+            use iroh::endpoint::{ReadError, ReadToEndError};
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ssh_port = listener.local_addr().unwrap().port();
+            let relay: RelayUrl = "http://127.0.0.1:9".parse().unwrap();
+            let mut server_builder = Tunnel::builder_ephemeral().await.unwrap();
+            server_builder.roost = Some(RoostConfig { ssh_port });
+            server_builder.relay_urls = vec![relay.clone()];
+            let server = server_builder.build().await.unwrap();
+            // The roost builder connects once to check that sshd is listening.
+            drop(
+                timeout(Duration::from_secs(10), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            let mut client_builder = Tunnel::builder_ephemeral().await.unwrap();
+            client_builder.relay_urls = vec![relay];
+            let client = client_builder.build().await.unwrap();
+            let connection = timeout(
+                Duration::from_secs(10),
+                client
+                    .endpoint()
+                    .connect(server.endpoint().addr(), PigeonsProtocol::ALPN),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(&PigeonsProtocol::STREAM_PREFACE)
+                .await
+                .unwrap();
+            let (mut socket, _) = timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            socket.write_all(b"partial-output").await.unwrap();
+            let mut banner = [0; 14];
+            recv.read_exact(&mut banner).await.unwrap();
+            assert_eq!(&banner, b"partial-output");
+            let mut byte = [0; 1];
+            send.reset(VarInt::from_u32(7)).unwrap();
+            let result = timeout(Duration::from_secs(10), recv.read_to_end(128))
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    result,
+                    Err(ReadToEndError::Read(ReadError::Reset(_)))
+                        | Err(ReadToEndError::Read(ReadError::ConnectionLost(_)))
+                ),
+                "{result:?}"
+            );
+            assert_eq!(
+                timeout(Duration::from_secs(10), socket.read(&mut byte))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            client.close().await.unwrap();
+            server.close().await.unwrap();
+        })
+        .await
+        .expect("transport test must terminate");
+    }
+
+    #[tokio::test]
+    async fn peer_stop_releases_local_socket() {
+        timeout(Duration::from_secs(15), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let handler = PigeonsProtocol::new(listener.local_addr().unwrap().port());
+            let (client, server, connection, peer) = connection_pair().await;
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(&PigeonsProtocol::STREAM_PREFACE)
+                .await
+                .unwrap();
+            let (accepted, ()) = tokio::join!(handler.accept(peer), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.write_all(b"banner").await.unwrap();
+                let mut banner = [0; 6];
+                recv.read_exact(&mut banner).await.unwrap();
+                assert_eq!(&banner, b"banner");
+                recv.stop(VarInt::from_u32(9)).unwrap();
+                socket.shutdown().await.unwrap();
+                send.shutdown().await.unwrap();
+                let mut byte = [0; 1];
+                assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+            });
+            accepted.unwrap();
+            client.close().await;
+            server.close().await;
+        })
+        .await
+        .expect("STOP must release the socket and report failed delivery");
+    }
 
     #[tokio::test]
     async fn stream_preface_is_required_and_consumed() {
-        let (mut writer, mut reader) = tokio::io::duplex(16);
-        writer
-            .write_all(&PigeonsProtocol::STREAM_PREFACE)
-            .await
-            .unwrap();
-        writer.write_all(b"SSH-").await.unwrap();
-        read_stream_preface(&mut reader).await.unwrap();
-        let mut banner = [0; 4];
-        reader.read_exact(&mut banner).await.unwrap();
-        assert_eq!(&banner, b"SSH-");
+        timeout(Duration::from_secs(15), async {
+            let (mut writer, mut reader) = duplex(16);
+            writer
+                .write_all(&PigeonsProtocol::STREAM_PREFACE)
+                .await
+                .unwrap();
+            writer.write_all(b"SSH-").await.unwrap();
+            read_stream_preface(&mut reader).await.unwrap();
+            let mut banner = [0; 4];
+            reader.read_exact(&mut banner).await.unwrap();
+            assert_eq!(&banner, b"SSH-");
 
-        let (mut writer, mut reader) = tokio::io::duplex(1);
-        writer.write_all(&[1]).await.unwrap();
-        assert_eq!(
-            read_stream_preface(&mut reader).await.unwrap_err().kind(),
-            std::io::ErrorKind::InvalidData
-        );
+            let (mut writer, mut reader) = duplex(1);
+            writer.write_all(&[1]).await.unwrap();
+            assert_eq!(
+                read_stream_preface(&mut reader).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+
+            let (mut writer, mut reader) = duplex(1);
+            assert!(
+                timeout(Duration::from_millis(50), read_stream_preface(&mut reader))
+                    .await
+                    .is_err()
+            );
+            writer.shutdown().await.unwrap();
+            assert_eq!(
+                read_stream_preface(&mut reader).await.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        })
+        .await
+        .expect("transport test must terminate");
     }
 
     #[tokio::test]
     async fn clean_remote_close_is_observed_as_stream_eof() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ssh_port = listener.local_addr().unwrap().port();
-        let service = tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                if socket.write_all(b"SSH-2.0-pigeons-test\r\n").await.is_err() {
-                    continue;
-                }
-                let mut request = Vec::new();
-                if socket.read_to_end(&mut request).await.is_err() {
-                    continue;
-                }
-                if request == b"half-close-payload" {
+        timeout(Duration::from_secs(15), async {
+            const PAYLOAD_LEN: usize = 2 * 1024 * 1024 + 17;
+            const BANNER: &[u8] = b"SSH-2.0-pigeons-test\r\n";
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let handler = PigeonsProtocol::new(listener.local_addr().unwrap().port());
+            let (client, server, connection, peer) = connection_pair().await;
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(&PigeonsProtocol::STREAM_PREFACE)
+                .await
+                .unwrap();
+            let (accepted, (), ()) = tokio::join!(
+                handler.accept(peer),
+                async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    socket.write_all(BANNER).await.unwrap();
+                    let mut request = Vec::new();
+                    socket.read_to_end(&mut request).await.unwrap();
+                    assert_eq!(request, vec![b'x'; PAYLOAD_LEN]);
+                    socket.write_all(&vec![b'y'; PAYLOAD_LEN]).await.unwrap();
                     socket.write_all(b"DRAINED").await.unwrap();
                     socket.shutdown().await.unwrap();
-                    break;
+                },
+                async {
+                    // No application input precedes the server's banner.
+                    let mut banner = [0; BANNER.len()];
+                    recv.read_exact(&mut banner).await.unwrap();
+                    assert_eq!(&banner, BANNER);
+                    send.write_all(&vec![b'x'; PAYLOAD_LEN]).await.unwrap();
+                    send.finish().unwrap();
+                    let response = recv.read_to_end(PAYLOAD_LEN + 7).await.unwrap();
+                    assert_eq!(&response[..PAYLOAD_LEN], vec![b'y'; PAYLOAD_LEN]);
+                    assert_eq!(&response[PAYLOAD_LEN..], b"DRAINED");
+                    assert_eq!(send.stopped().await.unwrap(), None);
                 }
-            }
-        });
-
-        let relay: RelayUrl = "http://127.0.0.1:9".parse().unwrap();
-        let mut server_builder = Tunnel::builder_ephemeral().await.unwrap();
-        server_builder.roost = Some(RoostConfig { ssh_port });
-        server_builder.relay_urls = vec![relay.clone()];
-        let server = server_builder.build().await.unwrap();
-        let server_addr = server.endpoint().addr();
-        assert!(server_addr.ip_addrs().next().is_some());
-
-        let mut client_builder = Tunnel::builder_ephemeral().await.unwrap();
-        client_builder.relay_urls = vec![relay];
-        let client = client_builder.build().await.unwrap();
-        let connection = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client
-                .endpoint()
-                .connect(server_addr, PigeonsProtocol::ALPN),
-        )
+            );
+            accepted.unwrap();
+            client.close().await;
+            server.close().await;
+        })
         .await
-        .unwrap()
-        .unwrap();
-        let (mut send, mut receive) = connection.open_bi().await.unwrap();
-        send.write_all(&PigeonsProtocol::STREAM_PREFACE)
-            .await
-            .unwrap();
-        send.write_all(b"half-close-payload").await.unwrap();
-        send.shutdown().await.unwrap();
+        .expect("large request and trailing response must drain after client EOF");
+    }
+    #[tokio::test]
+    async fn invalid_or_missing_preface_never_reaches_local_service() {
+        timeout(Duration::from_secs(15), async {
+            for preface in [b"".as_slice(), b"\x01".as_slice()] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let handler = PigeonsProtocol::new(listener.local_addr().unwrap().port());
+                let (client, server, connection, peer) = connection_pair().await;
+                let (mut send, _recv) = connection.open_bi().await.unwrap();
+                send.write_all(preface).await.unwrap();
+                send.finish().unwrap();
+                handler.accept(peer).await.unwrap();
+                assert!(
+                    timeout(Duration::from_millis(50), listener.accept())
+                        .await
+                        .is_err()
+                );
+                client.close().await;
+                server.close().await;
+            }
+        })
+        .await
+        .expect("rejected prefaces must finish without connecting to sshd");
+    }
 
-        let response =
-            tokio::time::timeout(std::time::Duration::from_secs(10), receive.read_to_end(128))
+    #[tokio::test]
+    async fn idle_peer_stop_releases_server_socket() {
+        timeout(Duration::from_secs(15), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let handler = PigeonsProtocol::new(listener.local_addr().unwrap().port());
+            let (client, server, connection, peer) = connection_pair().await;
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(&PigeonsProtocol::STREAM_PREFACE)
                 .await
-                .expect("remote response should finish")
-                .expect("clean peer close must be stream EOF");
-        assert_eq!(response, b"SSH-2.0-pigeons-test\r\nDRAINED");
+                .unwrap();
+            let (accepted, ()) = tokio::join!(handler.accept(peer), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.write_all(b"server-first").await.unwrap();
+                let mut banner = [0; 12];
+                recv.read_exact(&mut banner).await.unwrap();
+                assert_eq!(&banner, b"server-first");
+                recv.stop(VarInt::from_u32(9)).unwrap();
+                // Both input directions stay open; STOP alone must release the socket.
+                let mut byte = [0; 1];
+                assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+            });
+            accepted.unwrap();
+            client.close().await;
+            server.close().await;
+        })
+        .await
+        .expect("idle STOP must release the local sshd connection");
+    }
 
-        service.await.unwrap();
-        client.close().await.unwrap();
-        server.close().await.unwrap();
+    #[tokio::test]
+    async fn cancelled_handler_resets_partial_stream_and_accepts_reconnect() {
+        use iroh::endpoint::{ReadError, ReadToEndError};
+        timeout(Duration::from_secs(15), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let handler = PigeonsProtocol::new(listener.local_addr().unwrap().port());
+            let (client, server, connection, peer) = connection_pair().await;
+            let peer_control = peer.clone();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"\0partial").await.unwrap();
+            let mut socket = {
+                let accepted = handler.accept(peer);
+                tokio::pin!(accepted);
+                tokio::select! {
+                    result = &mut accepted => panic!("handler ended before cancellation: {result:?}"),
+                    socket = async {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        let mut bytes = [0; 7];
+                        socket.read_exact(&mut bytes).await.unwrap();
+                        assert_eq!(&bytes, b"partial");
+                        socket
+                    } => socket,
+                }
+            };
+            let mut byte = [0; 1];
+            assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+            let result = recv.read_to_end(32).await;
+            assert!(matches!(result, Err(ReadToEndError::Read(ReadError::Reset(_)))), "{result:?}");
+            connection.close(VarInt::from_u32(0), b"cancelled test connection");
+            drop(peer_control);
+            let (connection, peer) = tokio::join!(
+                client.connect(server.addr(), PigeonsProtocol::ALPN),
+                async { server.accept().await.unwrap().await }
+            );
+            let connection = connection.unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"\0restarted").await.unwrap();
+            send.finish().unwrap();
+            let (accepted, ()) = tokio::join!(handler.accept(peer.unwrap()), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                socket.read_to_end(&mut request).await.unwrap();
+                assert_eq!(request, b"restarted");
+                socket.write_all(b"trailer").await.unwrap();
+                socket.shutdown().await.unwrap();
+                assert_eq!(recv.read_to_end(32).await.unwrap(), b"trailer");
+            });
+            accepted.unwrap();
+            client.close().await;
+            server.close().await;
+        }).await.expect("handler cancellation and reconnect must terminate");
     }
 }
