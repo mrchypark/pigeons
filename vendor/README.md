@@ -46,3 +46,11 @@ Primary sources:
 - <https://rustsec.org/advisories/RUSTSEC-2023-0089.html>
 - <https://rustsec.org/advisories/RUSTSEC-2026-0543.html>
 - <https://rustsec.org/advisories/RUSTSEC-2024-0436.html>
+The netwatch 0.20.3 source is extracted from
+`https://static.crates.io/crates/netwatch/netwatch-0.20.3.crate`, SHA-256
+`e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18`.
+Iroh 1.6 requires netwatch ^0.20.3, so the same manifest-only security changes
+were carried forward from 0.20.2. Every Rust source, build script, and test is
+identical to that official archive. Only the normalized manifest is patched;
+nested Cargo.lock and registry VCS metadata are omitted, and the existing
+upstream license texts are retained.
