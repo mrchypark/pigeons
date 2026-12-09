@@ -10,8 +10,8 @@ license texts are included here as well.
 | Crate | Local manifest change | Removed advisory cause |
 | --- | --- | --- |
 | postcard 1.1.3 | Disable default `heapless-cas`; callers use alloc/std APIs | `heapless 0.7` → `atomic-polyfill` (RUSTSEC-2023-0089) |
-| netwatch 0.20.2 | Remove unused direct `chrono`; disable WMI's default date feature | Windows `chrono` (RUSTSEC-2026-0543) |
-| iroh-services 2.0.0 | Use `portmapper 0.20.2`, already used by iroh 1.5 | `portmapper 0.19` → `netwatch 0.19` → `netlink-packet-core 0.8` → `paste` (RUSTSEC-2024-0436) |
+| netwatch 0.20.3 | Remove unused direct `chrono`; disable WMI's default date feature | Windows `chrono` (RUSTSEC-2026-0543) |
+| iroh-services 2.0.0 | Use `portmapper 0.20.2`, already used by iroh 1.6 | `portmapper 0.19` → `netwatch 0.19` → `netlink-packet-core 0.8` → `paste` (RUSTSEC-2024-0436) |
 
 `atomic-polyfill` was an embedded-target dependency in the lockfile, not an active
 dependency of the supported desktop targets. Chrono was active on Windows; paste
@@ -33,7 +33,7 @@ Remove each patch when an official compatible release removes its cause, after
 checking the complete target graph and running
 `cargo deny --locked check --deny warnings advisories` without advisory ignores.
 In particular, postcard 1.2 still defaults to legacy
-heapless, and netwatch 0.20.3 still enables chrono, so those version bumps alone
+heapless, and unpatched netwatch 0.20.3 still enables chrono, so those version bumps alone
 do not resolve the findings.
 
 Primary sources:

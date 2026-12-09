@@ -202,7 +202,7 @@ version = "0.3.75"
 version = "0.22"
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies.portmapper]
-# Share iroh 1.5's network stack instead of the old netwatch/netlink/paste branch.
+# Share iroh 1.6's network stack instead of the old netwatch/netlink/paste branch.
 version = "0.20.2"
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies.temp_env_vars]
